@@ -238,6 +238,8 @@ export function splitSpeechChunks(text, wordsPerChunk = 8) {
 export class DispatchRelayStore {
   constructor() {
     this.sessions = new Map();
+    this.callTranscripts = new Map();
+    this.listeners = new Set();
     this.services = Object.fromEntries(
       Object.entries(SERVICE_CATALOG).map(([k, v]) => [k, { ...v }])
     );
@@ -260,7 +262,45 @@ export class DispatchRelayStore {
       wsActive: 0,
       wsRejectedTotal: 0,
       rateLimitedTotal: 0,
+      sseClientsActive: 0,
     };
+  }
+
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  #emitChange(event, payload = {}) {
+    const envelope = {
+      event,
+      at: new Date().toISOString(),
+      ...payload,
+    };
+    for (const listener of this.listeners) {
+      try {
+        listener(envelope);
+      } catch {
+        // isolate subscriber errors from state mutations
+      }
+    }
+  }
+
+  recordTranscriptTurn(callSid, entry) {
+    if (!callSid) return;
+    let list = this.callTranscripts.get(callSid);
+    if (!list) {
+      list = [];
+      this.callTranscripts.set(callSid, list);
+      if (this.callTranscripts.size > MAX_STORED_SESSIONS) {
+        const oldest = this.callTranscripts.keys().next().value;
+        if (oldest && oldest !== callSid) this.callTranscripts.delete(oldest);
+      }
+    }
+    list.push(entry);
+    if (list.length > MAX_TRANSCRIPT_TURNS) list.shift();
   }
 
   registerSession(session) {
@@ -278,6 +318,7 @@ export class DispatchRelayStore {
         this.sessions.delete(oldestKey);
       }
     }
+    this.#emitChange('session_registered', { sessionId: session.sessionId, callSid: session.callSid });
   }
 
   getServiceByKeyOrName(keyOrName) {
@@ -333,7 +374,7 @@ export class DispatchRelayStore {
       });
     }
 
-    return {
+    const result = {
       serviceKey: svcKey || 'general',
       service: svc ? svc.name : targetIncident?.service || 'general-platform',
       status: svc ? svc.status : 'mitigating',
@@ -342,6 +383,8 @@ export class DispatchRelayStore {
       action: actionText,
       incidentId: targetIncident ? targetIncident.id : null,
     };
+    this.#emitChange('runbook_executed', { serviceKey: result.serviceKey, incidentId: result.incidentId });
+    return result;
   }
 
   getIncidentDetail(ticketId) {
@@ -349,10 +392,11 @@ export class DispatchRelayStore {
     if (!incident) return null;
     const callEvents = this.callEvents.filter((e) => e.callSid === incident.callSid);
     const session = Array.from(this.sessions.values()).find((s) => s.callSid === incident.callSid);
+    const transcriptSource = session ? session.transcript : (this.callTranscripts.get(incident.callSid) || []);
     return {
       incident,
       callEvents,
-      transcript: session ? session.transcript.slice(-20) : [],
+      transcript: transcriptSource.slice(-20),
     };
   }
 
@@ -370,6 +414,7 @@ export class DispatchRelayStore {
     };
     this.callEvents.unshift(entry);
     if (this.callEvents.length > 50) this.callEvents.pop();
+    this.#emitChange('call_status', { id: entry.id, callSid: entry.callSid, callStatus: entry.callStatus });
     return entry;
   }
 
@@ -385,6 +430,7 @@ export class DispatchRelayStore {
         });
       }
     }
+    this.#emitChange('handoff_action', { callSid });
   }
 
   recordToolCall({ sessionId, callSid, tool, args = {}, result = {} }) {
@@ -399,6 +445,7 @@ export class DispatchRelayStore {
     };
     this.toolTrace.unshift(entry);
     if (this.toolTrace.length > 40) this.toolTrace.pop();
+    this.#emitChange('tool_call', { id: entry.id, tool, callSid: entry.callSid });
     return entry;
   }
 
@@ -434,6 +481,7 @@ export class DispatchRelayStore {
     this.incidents.unshift(ticket);
     if (this.incidents.length > 50) this.incidents.pop();
     this.metrics.ticketsCreated++;
+    this.#emitChange('incident_opened', { id: ticket.id, severity: ticket.severity, service: ticket.service });
     return ticket;
   }
 
@@ -444,15 +492,16 @@ export class DispatchRelayStore {
   }
 
   acknowledgeLatest(callSid) {
-    const match = this.incidents.find((t) => t.callSid === callSid && t.status === 'OPEN') ||
-      this.incidents.find((t) => t.status === 'OPEN') ||
-      this.incidents[0];
+    const match =
+      (callSid && this.incidents.find((t) => t.callSid === callSid && t.status === 'OPEN')) ||
+      this.incidents.find((t) => t.source === 'webhook' && t.status === 'OPEN');
     if (!match) return null;
     if (match.status === 'OPEN') {
       const now = new Date().toISOString();
       match.status = 'ACKNOWLEDGED';
       match.acknowledgedAt = now;
       match.timeline.push({ at: now, event: 'ACKNOWLEDGED', detail: 'Acknowledged via DTMF 1' });
+      this.#emitChange('incident_acknowledged', { id: match.id });
     }
     return match;
   }
@@ -471,6 +520,7 @@ export class DispatchRelayStore {
       match.acknowledgedAt = now;
       match.ackNote = ackNote;
       match.timeline.push({ at: now, event: 'ACKNOWLEDGED', detail: ackNote });
+      this.#emitChange('incident_acknowledged', { id: match.id });
     }
     return match;
   }
@@ -500,6 +550,7 @@ export class DispatchRelayStore {
       match.resolutionNote = resolutionNote;
       match.timeline.push({ at: now, event: 'RESOLVED', detail: resolutionNote });
       this.metrics.ticketsResolved++;
+      this.#emitChange('incident_resolved', { id: match.id });
     }
     return match;
   }
@@ -574,6 +625,9 @@ export class DispatchRelayStore {
       '# HELP relayops_rate_limited_total Total HTTP API requests rejected with 429',
       '# TYPE relayops_rate_limited_total counter',
       `relayops_rate_limited_total ${this.metrics.rateLimitedTotal}`,
+      '# HELP relayops_sse_clients_active Current active live telemetry SSE subscribers',
+      '# TYPE relayops_sse_clients_active gauge',
+      `relayops_sse_clients_active ${this.metrics.sseClientsActive}`,
     ];
     return lines.join('\n') + '\n';
   }
@@ -909,7 +963,11 @@ export async function maybeCallOpenAiBrain({
         for (const tc of message.tool_calls) {
           let parsedArgs = {};
           try {
-            parsedArgs = JSON.parse(tc.function?.arguments || '{}');
+            const rawArgs = tc.function?.arguments;
+            const decoded = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : rawArgs;
+            if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+              parsedArgs = decoded;
+            }
           } catch {
             parsedArgs = {};
           }
@@ -982,6 +1040,7 @@ export class ConversationRelaySession {
     if (this.transcript.length > MAX_TRANSCRIPT_TURNS) {
       this.transcript.shift();
     }
+    this.store.recordTranscriptTurn(this.callSid, entry);
   }
 
   #recordTool(tool, args, result) {
@@ -1232,6 +1291,7 @@ export class ConversationRelaySession {
 
     this.store.metrics.promptsTotal++;
     this.#pushTranscript({ role: 'caller', text: fullPrompt, at: this.lastUpdatedAt });
+    this.pendingEndHandoff = null;
 
     const turnGen = this.activeStreamGen;
     const llmAbort = new AbortController();
@@ -1253,15 +1313,31 @@ export class ConversationRelaySession {
       }
     }
     if (turnGen !== this.activeStreamGen || this.ws.closed || this.ended) {
+      this.pendingEndHandoff = null;
       return;
     }
     if (llmReply) {
       this.lastInterruptedUtterance = '';
       this.#recordTool('llm_brain_reply', { model: this.openAiModel || 'gpt-4o-mini' }, { chars: llmReply.length });
-      await this.#streamSpeech(llmReply);
-      if (this.pendingEndHandoff && turnGen === this.activeStreamGen && !this.ws.closed) {
+      const completed = await this.#streamSpeech(llmReply);
+      if (completed && this.pendingEndHandoff && !this.ws.closed && !this.ended) {
         const handoff = this.pendingEndHandoff;
         this.pendingEndHandoff = null;
+        this.store.metrics.escalationsTotal++;
+        this.ended = true;
+        this.ws.sendJson({ type: 'end', handoffData: JSON.stringify(handoff) });
+      }
+      return;
+    }
+
+    if (this.pendingEndHandoff) {
+      const handoff = this.pendingEndHandoff;
+      this.pendingEndHandoff = null;
+      const isResolved = handoff.reason === 'caller_resolved';
+      const completed = await this.#streamSpeech(
+        formatSpeech(this.#replyLang(), isResolved ? 'goodbye' : 'dtmfEscalate')
+      );
+      if (completed && !this.ws.closed && !this.ended) {
         this.store.metrics.escalationsTotal++;
         this.ended = true;
         this.ws.sendJson({ type: 'end', handoffData: JSON.stringify(handoff) });
@@ -1439,12 +1515,12 @@ export class ConversationRelaySession {
   async #streamSpeech(fullText) {
     const gen = ++this.activeStreamGen;
     const chunks = splitSpeechChunks(fullText, 8);
-    if (chunks.length === 0) return;
+    if (chunks.length === 0) return true;
 
     const spokenParts = [];
     for (let i = 0; i < chunks.length; i++) {
       if (gen !== this.activeStreamGen || this.ws.closed) {
-        return;
+        return false;
       }
       const isLast = i === chunks.length - 1;
       this.ws.sendJson({
@@ -1467,7 +1543,7 @@ export class ConversationRelaySession {
         });
       }
     }
-    if (gen === this.activeStreamGen) {
+    if (gen === this.activeStreamGen && !this.ws.closed) {
       const spoken = spokenParts.join('').trim();
       this.lastSpokenText = spoken;
       this.#pushTranscript({
@@ -1475,6 +1551,8 @@ export class ConversationRelaySession {
         text: spoken,
         at: new Date().toISOString(),
       });
+      return true;
     }
+    return false;
   }
 }

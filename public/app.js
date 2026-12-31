@@ -1,4 +1,5 @@
 const wsStatus = document.getElementById('wsStatus');
+const sseStatus = document.getElementById('sseStatus');
 const transcriptEl = document.getElementById('transcript');
 const promptForm = document.getElementById('promptForm');
 const promptInput = document.getElementById('promptInput');
@@ -16,9 +17,12 @@ const sensitivitySelect = document.getElementById('sensitivitySelect');
 const outboundResultEl = document.getElementById('outboundResult');
 
 let ws = null;
+let sse = null;
+let sseRefreshTimer = null;
 let streamLineEl = null;
 let currentStatusFilter = 'ALL';
 let expandedIncidentId = null;
+let expandedIncidentDetail = null;
 
 function appendTurn(role, text) {
   const div = document.createElement('div');
@@ -76,17 +80,29 @@ async function refreshState() {
         const srcTag = inc.source ? `[${inc.source}] ` : '';
         info.textContent = `${inc.id} [${inc.severity}] ${srcTag}${inc.service} (${inc.status}) — ${inc.summary}`;
         card.appendChild(info);
+        const actions = document.createElement('div');
+        actions.className = 'ticket-actions';
+        const tlBtn = document.createElement('button');
+        tlBtn.type = 'button';
+        tlBtn.textContent = expandedIncidentId === inc.id ? 'Hide Timeline' : 'Timeline';
+        tlBtn.addEventListener('click', async () => {
+          if (expandedIncidentId === inc.id) {
+            expandedIncidentId = null;
+            expandedIncidentDetail = null;
+          } else {
+            expandedIncidentId = inc.id;
+            expandedIncidentDetail = null;
+            try {
+              const detailRes = await fetch(`/api/incidents/${encodeURIComponent(inc.id)}`);
+              if (detailRes.ok) expandedIncidentDetail = await detailRes.json();
+            } catch {
+              expandedIncidentDetail = null;
+            }
+          }
+          refreshState();
+        });
+        actions.appendChild(tlBtn);
         if (inc.status !== 'RESOLVED') {
-          const actions = document.createElement('div');
-          actions.className = 'ticket-actions';
-          const tlBtn = document.createElement('button');
-          tlBtn.type = 'button';
-          tlBtn.textContent = expandedIncidentId === inc.id ? 'Hide Timeline' : 'Timeline';
-          tlBtn.addEventListener('click', () => {
-            expandedIncidentId = expandedIncidentId === inc.id ? null : inc.id;
-            refreshState();
-          });
-          actions.appendChild(tlBtn);
           const runBtn = document.createElement('button');
           runBtn.type = 'button';
           runBtn.textContent = 'Runbook';
@@ -113,20 +129,8 @@ async function refreshState() {
             refreshState();
           });
           actions.appendChild(btn);
-          card.appendChild(actions);
-        } else {
-          const actions = document.createElement('div');
-          actions.className = 'ticket-actions';
-          const tlBtn = document.createElement('button');
-          tlBtn.type = 'button';
-          tlBtn.textContent = expandedIncidentId === inc.id ? 'Hide Timeline' : 'Timeline';
-          tlBtn.addEventListener('click', () => {
-            expandedIncidentId = expandedIncidentId === inc.id ? null : inc.id;
-            refreshState();
-          });
-          actions.appendChild(tlBtn);
-          card.appendChild(actions);
         }
+        card.appendChild(actions);
         if (expandedIncidentId === inc.id && Array.isArray(inc.timeline)) {
           const tlBox = document.createElement('div');
           tlBox.className = 'trace-list';
@@ -136,6 +140,23 @@ async function refreshState() {
             row.className = 'trace-row';
             row.textContent = `${step.at} [${step.event}] ${step.detail}`;
             tlBox.appendChild(row);
+          }
+          const detail = expandedIncidentDetail?.incident?.id === inc.id ? expandedIncidentDetail : null;
+          if (detail && Array.isArray(detail.callEvents) && detail.callEvents.length) {
+            for (const ce of detail.callEvents.slice(0, 4)) {
+              const row = document.createElement('div');
+              row.className = 'trace-row';
+              row.textContent = `CALL ${ce.callSid} -> ${ce.callStatus}${ce.handoffReason ? ` (${ce.handoffReason})` : ''}`;
+              tlBox.appendChild(row);
+            }
+          }
+          if (detail && Array.isArray(detail.transcript) && detail.transcript.length) {
+            for (const tr of detail.transcript.slice(-4)) {
+              const row = document.createElement('div');
+              row.className = 'trace-row';
+              row.textContent = `[${String(tr.role || 'log').toUpperCase()}] ${tr.text}`;
+              tlBox.appendChild(row);
+            }
           }
           card.appendChild(tlBox);
         }
@@ -342,6 +363,37 @@ promptForm.addEventListener('submit', (e) => {
   sendPrompt(val);
 });
 
+function connectTelemetrySse() {
+  if (typeof EventSource !== 'function' || sse) return;
+  sse = new EventSource('/api/events');
+  const scheduleRefresh = () => {
+    if (sseRefreshTimer) return;
+    sseRefreshTimer = setTimeout(() => {
+      sseRefreshTimer = null;
+      refreshState();
+    }, 60);
+  };
+  sse.addEventListener('ready', () => {
+    if (sseStatus) sseStatus.textContent = 'Telemetry SSE: Live';
+  });
+  for (const evt of [
+    'session_registered',
+    'call_status',
+    'handoff_action',
+    'tool_call',
+    'incident_opened',
+    'incident_acknowledged',
+    'incident_resolved',
+    'runbook_executed',
+  ]) {
+    sse.addEventListener(evt, scheduleRefresh);
+  }
+  sse.addEventListener('error', () => {
+    if (sseStatus) sseStatus.textContent = 'Telemetry SSE: Reconnecting...';
+  });
+}
+
 loadTwiml();
 refreshState();
+connectTelemetrySse();
 connectRelay();

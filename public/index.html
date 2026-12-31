@@ -165,9 +165,12 @@
   <header>
     <div class="brand">
       <h1>RelayOps Voice Dispatch</h1>
-      <span class="badge">Twilio ConversationRelay v0.8.0</span>
+      <span class="badge">Twilio ConversationRelay v0.9.0</span>
     </div>
-    <div id="wsStatus" class="muted">WebSocket: Disconnected</div>
+    <div class="row" style="margin-top: 0; gap: 12px; align-items: center;">
+      <div id="sseStatus" class="muted">Telemetry SSE: Connecting...</div>
+      <div id="wsStatus" class="muted">WebSocket: Disconnected</div>
+    </div>
   </header>
 
   <main>

@@ -76,6 +76,13 @@ function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    let ended = false;
+    const onAbort = () => {
+      if (!settled && !ended) {
+        settled = true;
+        reject(new Error('Request aborted before body completed'));
+      }
+    };
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
@@ -88,10 +95,19 @@ function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!settled) resolve(Buffer.concat(chunks).toString('utf8'));
+      ended = true;
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
     });
+    req.on('aborted', onAbort);
+    req.on('close', onAbort);
     req.on('error', (err) => {
-      if (!settled) reject(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     });
   });
 }
@@ -102,21 +118,22 @@ async function readOptionalJsonBody(req, res) {
     rawBody = await readRequestBody(req);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      sendJson(res, 413, { error: 'payload_too_large' });
+      sendJson(res, 413, { error: 'payload_too_large' }, { Connection: 'close' });
       return null;
     }
-    throw err;
+    sendJson(res, 400, { error: 'request_aborted' }, { Connection: 'close' });
+    return null;
   }
   if (!rawBody.trim()) return {};
   try {
     const parsed = JSON.parse(rawBody);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      sendJson(res, 400, { error: 'json_object_required' });
+      sendJson(res, 400, { error: 'json_object_required' }, { Connection: 'close' });
       return null;
     }
     return parsed;
   } catch {
-    sendJson(res, 400, { error: 'invalid_json' });
+    sendJson(res, 400, { error: 'invalid_json' }, { Connection: 'close' });
     return null;
   }
 }
@@ -141,7 +158,7 @@ function parseSafeUrl(req) {
   }
 }
 
-function sendJson(res, status, data, extraHeaders = {}) {
+function sendJson(res, status, data, extraHeaders = {}, headOnly = false) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
@@ -149,7 +166,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
     'Cache-Control': 'no-store',
     ...extraHeaders,
   });
-  res.end(body);
+  res.end(headOnly ? undefined : body);
 }
 
 export function createRelayServer(options = {}) {
@@ -166,6 +183,8 @@ export function createRelayServer(options = {}) {
   const escalationNumber = options.escalationNumber ?? process.env.ESCALATION_NUMBER ?? '';
   const trustProxy = Boolean(options.trustProxy);
   const maxConcurrentWs = options.maxConcurrentWs ?? 64;
+  const maxSseClients = options.maxSseClients ?? 32;
+  const sseClients = new Set();
   const rateLimiter = new SlidingWindowRateLimiter({
     windowMs: options.rateLimitWindowMs ?? 10_000,
     maxRequests: options.rateLimitMaxRequests ?? 120,
@@ -244,10 +263,12 @@ export function createRelayServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     const reqUrl = parseSafeUrl(req);
     if (!reqUrl) {
-      sendJson(res, 400, { error: 'invalid_request_url' });
+      sendJson(res, 400, { error: 'invalid_request_url' }, { Connection: 'close' });
       return;
     }
     const pathname = reqUrl.pathname;
+    const isHead = req.method === 'HEAD';
+    const isGetOrHead = req.method === 'GET' || isHead;
 
     if (
       (req.method === 'POST' && pathname.startsWith('/api/')) ||
@@ -269,43 +290,89 @@ export function createRelayServer(options = {}) {
       }
     }
 
-    if (pathname === '/favicon.ico' && req.method === 'GET') {
+    if (pathname === '/favicon.ico' && isGetOrHead) {
       res.writeHead(204, SECURITY_HEADERS);
       res.end();
       return;
     }
 
-    if (pathname === '/healthz' && req.method === 'GET') {
+    if (pathname === '/healthz' && isGetOrHead) {
       sendJson(res, 200, {
         ok: true,
         service: 'twilio-voice-dispatch-relay',
-        version: '0.8.0',
+        version: '0.9.0',
         signatureRequired: Boolean(authToken),
         llmEnabled: Boolean(openAiKey),
         wsActive: store.metrics.wsActive,
         maxConcurrentWs,
+        sseClientsActive: store.metrics.sseClientsActive,
         callStatusEvents: store.metrics.callStatusEventsTotal,
-      });
+      }, {}, isHead);
       return;
     }
 
-    if (pathname === '/metrics' && req.method === 'GET') {
+    if (pathname === '/metrics' && isGetOrHead) {
       res.writeHead(200, {
         ...SECURITY_HEADERS,
         'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(store.renderPrometheusMetrics());
+      res.end(isHead ? undefined : store.renderPrometheusMetrics());
       return;
     }
 
-    if (pathname === '/api/state' && req.method === 'GET') {
-      sendJson(res, 200, store.snapshot());
+    if (pathname === '/api/events' && req.method === 'GET') {
+      if (sseClients.size >= maxSseClients) {
+        sendJson(res, 503, { error: 'sse_capacity_reached' }, { 'Retry-After': '5' });
+        return;
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, version: '0.9.0' })}\n\n`);
+      let closed = false;
+      const client = { res, close: null };
+      const unsub = store.subscribe((ev) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`event: ${ev.event}\ndata: ${JSON.stringify(ev)}\n\n`);
+      });
+      const heartbeat = setInterval(() => {
+        if (!closed && !res.writableEnded && !res.destroyed) {
+          res.write(': keepalive\n\n');
+        }
+      }, 15_000);
+      heartbeat.unref?.();
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsub();
+        sseClients.delete(client);
+        store.metrics.sseClientsActive = sseClients.size;
+      };
+      client.close = () => {
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      };
+      sseClients.add(client);
+      store.metrics.sseClientsActive = sseClients.size;
+      req.on('close', cleanup);
+      res.on('close', cleanup);
       return;
     }
 
-    if (pathname === '/api/services' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, services: Object.values(store.services) });
+    if (pathname === '/api/state' && isGetOrHead) {
+      sendJson(res, 200, store.snapshot(), {}, isHead);
+      return;
+    }
+
+    if (pathname === '/api/services' && isGetOrHead) {
+      sendJson(res, 200, { ok: true, services: Object.values(store.services) }, {}, isHead);
       return;
     }
 
@@ -475,10 +542,11 @@ export function createRelayServer(options = {}) {
         rawBody = await readRequestBody(req);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
-          sendJson(res, 413, { error: 'payload_too_large' });
+          sendJson(res, 413, { error: 'payload_too_large' }, { Connection: 'close' });
           return;
         }
-        throw err;
+        sendJson(res, 400, { error: 'request_aborted' }, { Connection: 'close' });
+        return;
       }
       let postParams = {};
       const contentType = req.headers['content-type'] || '';
@@ -488,12 +556,12 @@ export function createRelayServer(options = {}) {
         try {
           const parsed = JSON.parse(rawBody);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            sendJson(res, 400, { error: 'json_object_required' });
+            sendJson(res, 400, { error: 'json_object_required' }, { Connection: 'close' });
             return;
           }
           postParams = parsed;
         } catch {
-          sendJson(res, 400, { error: 'invalid_json' });
+          sendJson(res, 400, { error: 'invalid_json' }, { Connection: 'close' });
           return;
         }
       }
@@ -566,7 +634,7 @@ export function createRelayServer(options = {}) {
       return;
     }
 
-    if (pathname === '/twiml/voice' && (req.method === 'POST' || req.method === 'GET')) {
+    if (pathname === '/twiml/voice' && (req.method === 'POST' || isGetOrHead)) {
       let rawBody = '';
       let postParams = {};
       if (req.method === 'POST') {
@@ -574,10 +642,11 @@ export function createRelayServer(options = {}) {
           rawBody = await readRequestBody(req);
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
-            sendJson(res, 413, { error: 'payload_too_large' });
+            sendJson(res, 413, { error: 'payload_too_large' }, { Connection: 'close' });
             return;
           }
-          throw err;
+          sendJson(res, 400, { error: 'request_aborted' }, { Connection: 'close' });
+          return;
         }
         const contentType = req.headers['content-type'] || '';
         if (contentType.includes('application/x-www-form-urlencoded')) {
@@ -586,12 +655,12 @@ export function createRelayServer(options = {}) {
           try {
             const parsed = JSON.parse(rawBody);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              sendJson(res, 400, { error: 'json_object_required' });
+              sendJson(res, 400, { error: 'json_object_required' }, { Connection: 'close' });
               return;
             }
             postParams = parsed;
           } catch {
-            sendJson(res, 400, { error: 'invalid_json' });
+            sendJson(res, 400, { error: 'invalid_json' }, { Connection: 'close' });
             return;
           }
         }
@@ -634,11 +703,11 @@ export function createRelayServer(options = {}) {
         'Content-Type': 'application/xml; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(xml);
+      res.end(isHead ? undefined : xml);
       return;
     }
 
-    if (pathname === '/api/twiml-preview' && req.method === 'GET') {
+    if (pathname === '/api/twiml-preview' && isGetOrHead) {
       const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
       const sensitivity = resolveInterruptSensitivity(reqUrl.searchParams.get('sensitivity') || 'medium');
       const host = publicHost || req.headers.host || '127.0.0.1:8790';
@@ -659,11 +728,11 @@ export function createRelayServer(options = {}) {
         'Content-Type': 'application/xml; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(xml);
+      res.end(isHead ? undefined : xml);
       return;
     }
 
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/app.js')) {
+    if (isGetOrHead && (pathname === '/' || pathname === '/index.html' || pathname === '/app.js')) {
       const fileName = pathname === '/' ? 'index.html' : pathname.slice(1);
       const filePath = path.join(PUBLIC_DIR, fileName);
       try {
@@ -676,11 +745,11 @@ export function createRelayServer(options = {}) {
           'Content-Type': contentType,
           'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:;",
         });
-        res.end(content);
+        res.end(isHead ? undefined : content);
         return;
       } catch {
         res.writeHead(404, SECURITY_HEADERS);
-        res.end('Not Found');
+        res.end(isHead ? undefined : 'Not Found');
         return;
       }
     }
@@ -747,6 +816,16 @@ export function createRelayServer(options = {}) {
     ws.on('close', cleanup);
     socket.on('close', cleanup);
   });
+
+  const origClose = server.close.bind(server);
+  server.close = (cb) => {
+    for (const client of Array.from(sseClients)) {
+      client.close?.();
+    }
+    const ret = origClose(cb);
+    server.closeAllConnections?.();
+    return ret;
+  };
 
   return { server, store };
 }

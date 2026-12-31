@@ -576,7 +576,7 @@ test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcur
       assert.equal(r.headers.get('x-frame-options'), 'DENY');
     }
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.8.0');
+    assert.equal(health.version, '0.9.0');
 
     // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
     const postInit = {
@@ -1023,7 +1023,7 @@ test('23. Missing INC-xxx never mutates open tickets, invalid dispatchTo leaves 
     const svcJson = await svcRes.json();
     assert.equal(svcJson.services.length, 4);
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.8.0');
+    assert.equal(health.version, '0.9.0');
   } finally {
     server.close();
   }
@@ -1245,6 +1245,127 @@ test('24. RFC 6455 invalid wire close code returns 1002 and barge-in after trigg
     assert.equal(store.sessions.get('VX-HO').ended, false);
     assert.equal(messages.some((m) => m.type === 'end'), false);
     ws.close();
+  } finally {
+    server.close();
+  }
+});
+
+test('27. Live SSE /api/events stream emits telemetry updates, enforces maxSseClients 503, and HEAD/Connection:close framing guards work', async () => {
+  const { server, store, baseHttp } = await startTestServer({ maxSseClients: 1 });
+  const ac = new AbortController();
+  let reader = null;
+  try {
+    // HEAD probes on core endpoints succeed with empty body & security headers
+    for (const ep of ['/', '/index.html', '/app.js', '/healthz', '/metrics', '/api/services', '/api/twiml-preview']) {
+      const hr = await fetch(`${baseHttp}${ep}`, { method: 'HEAD' });
+      assert.equal(hr.status, 200, `HEAD ${ep} failed`);
+      assert.equal(hr.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(await hr.text(), '');
+    }
+
+    // Framing 400 sets Connection: close
+    const badJsonRes = await fetch(`${baseHttp}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '["not-an-object"]',
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.equal(badJsonRes.headers.get('connection'), 'close');
+
+    // Subscribe to /api/events and verify live webhook pushes SSE event
+    const sseRes = await fetch(`${baseHttp}/api/events`, { signal: ac.signal });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+    reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await reader.read();
+    assert.match(decoder.decode(firstChunk.value), /event: ready/);
+
+    // Second SSE client exceeds maxSseClients=1 -> 503
+    const capRes = await fetch(`${baseHttp}/api/events`);
+    assert.equal(capRes.status, 503);
+
+    const postRes = await fetch(`${baseHttp}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serviceKey: 'payments', severity: 'SEV-1', summary: 'SSE webhook test' }),
+    });
+    assert.equal(postRes.status, 201);
+
+    let sseLog = '';
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !sseLog.includes('event: incident_opened')) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (next.value) sseLog += decoder.decode(next.value);
+    }
+    assert.match(sseLog, /event: incident_opened/);
+    assert.match(sseLog, /INC-101/);
+    const prom = await (await fetch(`${baseHttp}/metrics`)).text();
+    assert.match(prom, /relayops_sse_clients_active 1/);
+  } finally {
+    await reader?.cancel().catch(() => {});
+    ac.abort();
+    server.close();
+    assert.equal(store.metrics.sseClientsActive >= 0, true);
+  }
+});
+
+test('28. DTMF 1 isolates calls from stealing peer voice tickets, retains closed-call transcripts, and handles LLM handoff w/ null final text', async () => {
+  let round = 0;
+  const { server, store, baseHttp, baseWs } = await startTestServer({
+    chunkDelayMs: 1,
+    openAiKey: 'test-key',
+    fetchImpl: async () => {
+      round++;
+      if (round === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'tc_ho', type: 'function', function: { name: 'trigger_handoff', arguments: '{"reason":"caller_resolved"}' } }],
+              },
+            }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ message: { role: 'assistant', content: '' } }] }),
+      };
+    },
+  });
+  try {
+    // Call A opens a voice ticket; Call B pressing DTMF 1 must NOT steal/ack Call A's ticket
+    const callAInc = store.createTicket({ serviceKey: 'database', severity: 'SEV-1', summary: 'Call A db alert', callSid: 'CA-A', source: 'voice' });
+    assert.equal(store.acknowledgeLatest('CA-B'), null);
+    assert.equal(callAInc.status, 'OPEN');
+
+    // Webhook Alertmanager alert CAN be acknowledged via DTMF 1 by an on-call responder
+    const hookInc = store.createTicket({ serviceKey: 'inference', severity: 'SEV-2', summary: 'Webhook alert', callSid: 'WEBHOOK-ALERT', source: 'webhook' });
+    const ackedHook = store.acknowledgeLatest('CA-B');
+    assert.equal(ackedHook?.id, hookInc.id);
+    assert.equal(callAInc.status, 'OPEN');
+
+    // LLM invokes trigger_handoff then returns empty text -> finalizes cleanly without fallback ticket
+    const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-HO-NULL', callSid: 'CA-HO-NULL' }));
+    const hoTicket = store.createTicket({ serviceKey: 'auth', severity: 'SEV-2', summary: 'Auth check', callSid: 'CA-HO-NULL', source: 'voice' });
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'All set thanks', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'end'));
+    const endFrame = messages.find((m) => m.type === 'end');
+    assert.equal(JSON.parse(endFrame.handoffData).reason, 'caller_resolved');
+    assert.equal(store.incidents.length, 3);
+    ws.close();
+    await waitFor(() => store.metrics.wsActive === 0);
+
+    // Closed session transcript remains accessible via GET /api/incidents/:id
+    const detail = await (await fetch(`${baseHttp}/api/incidents/${hoTicket.id}`)).json();
+    assert.equal(detail.ok, true);
+    assert.equal(detail.transcript.some((t) => t.text.includes('All set thanks')), true);
   } finally {
     server.close();
   }
