@@ -576,7 +576,7 @@ test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcur
       assert.equal(r.headers.get('x-frame-options'), 'DENY');
     }
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.4.0');
+    assert.equal(health.version, '0.5.0');
 
     // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
     const postInit = {
@@ -672,6 +672,132 @@ test('16. Concurrent 10-call WebSocket + HTTP lifecycle burst preserves exact ti
     const openData = await openRes.json();
     assert.equal(openData.count, 10);
   } finally {
+    server.close();
+  }
+});
+
+test('17. RFC 6455 rejects unmasked client frames and non-zero RSV bits immediately with 1002', async () => {
+  const { server, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { port } = new URL(baseWs);
+  async function sendRawFrameAndAwaitClose(frameBytes) {
+    return new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          sock.write(frameBytes);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for WS 1002 close')), 1500);
+    });
+  }
+  try {
+    // Unmasked client text frame ("hi") must fail with 1002.
+    assert.equal(await sendRawFrameAndAwaitClose(Buffer.from([0x81, 0x02, 0x68, 0x69])), 1002);
+    // Masked text frame with RSV1=1 (0xC1) when no extension negotiated must fail with 1002.
+    assert.equal(await sendRawFrameAndAwaitClose(Buffer.from([0xc1, 0x80, 0x00, 0x00, 0x00, 0x00])), 1002);
+  } finally {
+    server.close();
+  }
+});
+
+test('18. /twiml/status verifies HMAC signature, records call lifecycle, and custom ack/resolve notes sanitize postmortem', async () => {
+  const authToken = 'status-secret-token';
+  const { server, store, baseHttp } = await startTestServer({ twilioAuthToken: authToken, chunkDelayMs: 1 });
+  try {
+    const statusUrl = `${baseHttp}/twiml/status`;
+    const params = { CallSid: 'CA-STAT-1', CallStatus: 'completed', CallDuration: '42', Direction: 'inbound' };
+    const badRes = await fetch(statusUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': 'wrong',
+      },
+      body: new URLSearchParams(params).toString(),
+    });
+    assert.equal(badRes.status, 403);
+
+    const sig = computeTwilioSignature(authToken, statusUrl, params);
+    const okRes = await fetch(statusUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': sig,
+      },
+      body: new URLSearchParams(params).toString(),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.event.callStatus, 'completed');
+    assert.equal(okJson.event.durationSec, 42);
+
+    const t = store.createTicket({ serviceKey: 'payments', severity: 'SEV-1', summary: 'Bad\n|table <script>', callSid: 'CA-STAT-1' });
+    const ackRes = await fetch(`${baseHttp}/api/incidents/${t.id}/acknowledge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: 'Draining stripe queue\nnow' }),
+    });
+    assert.equal(ackRes.status, 200);
+    const resRes = await fetch(`${baseHttp}/api/incidents/${t.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: 'Rolled back `bad` worker' }),
+    });
+    assert.equal(resRes.status, 200);
+
+    const md = await (await fetch(`${baseHttp}/api/export/postmortem`)).text();
+    assert.match(md, /CA-STAT-1/);
+    assert.match(md, /42s/);
+    assert.doesNotMatch(md, /<script>/);
+    const metricsTxt = await (await fetch(`${baseHttp}/metrics`)).text();
+    assert.match(metricsTxt, /relayops_call_status_events_total 1/);
+  } finally {
+    server.close();
+  }
+});
+
+test('19. Multilingual offline triage, prompt msg.lang tracking, DTMF 0 repeat, and TwiML hints/sensitivity work', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    const twiml = await (await fetch(`${baseHttp}/twiml/voice?lang=es-ES&sensitivity=high`, { method: 'POST' })).text();
+    assert.match(twiml, /interruptSensitivity="high"/);
+    assert.match(twiml, /hints="payments-api/);
+    assert.match(twiml, /action="https?:\/\/.*\/twiml\/status"/);
+
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-ES', callSid: 'CA-ES' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Payments API tiene errores 500', lang: 'es-ES', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const esReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(esReply, /Ticket SEV-1 INC-101 registrado para payments-api/);
+    assert.equal(store.sessions.get('VX-ES').language, 'es-ES');
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '0' }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const repeatReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(repeatReply, /Ticket SEV-1 INC-101 registrado/);
+  } finally {
+    ws.close();
     server.close();
   }
 });

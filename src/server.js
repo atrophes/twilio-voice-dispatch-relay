@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 import {
   buildConversationRelayTwiml,
   resolveExternalRequestUrl,
+  resolveInterruptSensitivity,
   resolveLanguageProfile,
+  SRE_RECOGNITION_HINTS,
   verifyTwilioSignature,
 } from './twilio_security.js';
 import { acceptWebSocketUpgrade } from './ws_server.js';
@@ -64,6 +66,12 @@ class PayloadTooLargeError extends Error {
 
 function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > limitBytes) {
+      req.resume();
+      reject(new PayloadTooLargeError());
+      return;
+    }
     const chunks = [];
     let total = 0;
     let settled = false;
@@ -85,6 +93,32 @@ function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
       if (!settled) reject(err);
     });
   });
+}
+
+async function readOptionalJsonBody(req, res) {
+  let rawBody = '';
+  try {
+    rawBody = await readRequestBody(req);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      sendJson(res, 413, { error: 'payload_too_large' });
+      return null;
+    }
+    throw err;
+  }
+  if (!rawBody.trim()) return {};
+  try {
+    const parsed = JSON.parse(rawBody);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    sendJson(res, 400, { error: 'invalid_json' });
+    return null;
+  }
+}
+
+function cleanNote(value, fallback) {
+  const cleaned = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 280) : fallback;
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -121,7 +155,8 @@ export function createRelayServer(options = {}) {
 
     if (
       (req.method === 'POST' && pathname.startsWith('/api/')) ||
-      pathname === '/twiml/voice'
+      pathname === '/twiml/voice' ||
+      pathname === '/twiml/status'
     ) {
       const clientKey = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
         .split(',')[0]
@@ -149,11 +184,12 @@ export function createRelayServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         service: 'twilio-voice-dispatch-relay',
-        version: '0.4.0',
+        version: '0.5.0',
         signatureRequired: Boolean(authToken),
         llmEnabled: Boolean(openAiKey),
         wsActive: store.metrics.wsActive,
         maxConcurrentWs,
+        callStatusEvents: store.metrics.callStatusEventsTotal,
       });
       return;
     }
@@ -249,21 +285,24 @@ export function createRelayServer(options = {}) {
         return;
       }
       const langProfile = resolveLanguageProfile(body.lang || 'en-US');
+      const sensitivity = resolveInterruptSensitivity(body.interruptSensitivity || 'medium');
       const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
-      const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}`;
+      const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}&sensitivity=${encodeURIComponent(sensitivity)}`;
+      const statusCallbackUrl = `https://${host}/twiml/status`;
       if (!twilioAccountSid || !authToken || !twilioFromNumber) {
         store.recordToolCall({
           sessionId: 'outbound-dispatch',
           callSid: 'DRY-RUN',
           tool: 'dispatch_outbound_call',
-          args: { to: toNumber, lang: langProfile.language, dryRun: true },
-          result: { twimlUrl },
+          args: { to: toNumber, lang: langProfile.language, sensitivity, dryRun: true },
+          result: { twimlUrl, statusCallbackUrl },
         });
         sendJson(res, 200, {
           ok: true,
           dryRun: true,
           to: toNumber,
           twimlUrl,
+          statusCallbackUrl,
           note: 'Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER to place live calls.',
         });
         return;
@@ -272,6 +311,8 @@ export function createRelayServer(options = {}) {
         To: toNumber,
         From: twilioFromNumber,
         Url: twimlUrl,
+        StatusCallback: statusCallbackUrl,
+        StatusCallbackMethod: 'POST',
       });
       const auth = Buffer.from(`${twilioAccountSid}:${authToken}`, 'utf8').toString('base64');
       const twilioRes = await fetchImpl(
@@ -310,7 +351,10 @@ export function createRelayServer(options = {}) {
 
     const ackMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)\/acknowledge$/i);
     if (ackMatch && req.method === 'POST') {
-      const updated = store.acknowledgeIncident(ackMatch[1], 'Acknowledged from RelayOps Studio');
+      const body = await readOptionalJsonBody(req, res);
+      if (body === null) return;
+      const note = cleanNote(body.note, 'Acknowledged from RelayOps Studio');
+      const updated = store.acknowledgeIncident(ackMatch[1], note);
       if (!updated) {
         sendJson(res, 404, { error: 'incident_not_found' });
         return;
@@ -319,7 +363,7 @@ export function createRelayServer(options = {}) {
         sessionId: 'studio-http',
         callSid: updated.callSid,
         tool: 'acknowledge_incident',
-        args: { id: updated.id },
+        args: { id: updated.id, note },
         result: { status: updated.status },
       });
       sendJson(res, 200, { ok: true, incident: updated });
@@ -328,7 +372,10 @@ export function createRelayServer(options = {}) {
 
     const resolveMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)\/resolve$/i);
     if (resolveMatch && req.method === 'POST') {
-      const updated = store.resolveIncident(resolveMatch[1], 'Resolved from RelayOps Studio');
+      const body = await readOptionalJsonBody(req, res);
+      if (body === null) return;
+      const note = cleanNote(body.note, 'Resolved from RelayOps Studio');
+      const updated = store.resolveIncident(resolveMatch[1], note);
       if (!updated) {
         sendJson(res, 404, { error: 'incident_not_found' });
         return;
@@ -337,10 +384,60 @@ export function createRelayServer(options = {}) {
         sessionId: 'studio-http',
         callSid: updated.callSid,
         tool: 'resolve_incident',
-        args: { id: updated.id },
+        args: { id: updated.id, note },
         result: { status: updated.status },
       });
       sendJson(res, 200, { ok: true, incident: updated });
+      return;
+    }
+
+    if (pathname === '/twiml/status' && req.method === 'POST') {
+      let rawBody = '';
+      try {
+        rawBody = await readRequestBody(req);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: 'payload_too_large' });
+          return;
+        }
+        throw err;
+      }
+      let postParams = {};
+      const contentType = req.headers['content-type'] || '';
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
+      } else if (rawBody.trim()) {
+        try {
+          postParams = JSON.parse(rawBody);
+        } catch {
+          sendJson(res, 400, { error: 'invalid_json' });
+          return;
+        }
+      }
+      if (authToken) {
+        const sig = req.headers['x-twilio-signature'];
+        const extUrl = resolveExternalRequestUrl(req);
+        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
+          sendJson(res, 403, { error: 'invalid_twilio_signature' });
+          return;
+        }
+      }
+      const event = store.recordCallStatus({
+        callSid: postParams.CallSid || postParams.callSid || 'CA-STATUS',
+        callStatus: postParams.CallStatus || postParams.callStatus || 'completed',
+        direction: postParams.Direction || postParams.direction || 'inbound',
+        durationSec: postParams.CallDuration ?? postParams.durationSec ?? null,
+        from: postParams.From || postParams.from || '',
+        to: postParams.To || postParams.to || '',
+      });
+      store.recordToolCall({
+        sessionId: 'twilio-status-webhook',
+        callSid: event.callSid,
+        tool: 'call_status_callback',
+        args: { callStatus: event.callStatus, durationSec: event.durationSec },
+        result: { id: event.id },
+      });
+      sendJson(res, 200, { ok: true, event });
       return;
     }
 
@@ -380,8 +477,10 @@ export function createRelayServer(options = {}) {
       }
 
       const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
+      const sensitivity = resolveInterruptSensitivity(reqUrl.searchParams.get('sensitivity') || 'medium');
       const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
       const proto = req.headers['x-forwarded-proto'] === 'http' && !publicHost ? 'ws' : 'wss';
+      const httpProto = proto === 'ws' ? 'http' : 'https';
       const wsUrl = `${proto}://${host}/ws/conversation-relay`;
       const xml = buildConversationRelayTwiml({
         websocketUrl: wsUrl,
@@ -390,6 +489,9 @@ export function createRelayServer(options = {}) {
         ttsProvider: langProfile.ttsProvider,
         transcriptionProvider: langProfile.transcriptionProvider,
         language: langProfile.language,
+        interruptSensitivity: sensitivity,
+        hints: SRE_RECOGNITION_HINTS,
+        actionUrl: `${httpProto}://${host}/twiml/status`,
         customParameters: {
           callerFrom: postParams.From || 'simulator',
           callSid: postParams.CallSid || 'CA-SIM',
@@ -406,6 +508,7 @@ export function createRelayServer(options = {}) {
 
     if (pathname === '/api/twiml-preview' && req.method === 'GET') {
       const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
+      const sensitivity = resolveInterruptSensitivity(reqUrl.searchParams.get('sensitivity') || 'medium');
       const host = publicHost || req.headers.host || '127.0.0.1:8790';
       const xml = buildConversationRelayTwiml({
         websocketUrl: `wss://${host}/ws/conversation-relay`,
@@ -414,7 +517,10 @@ export function createRelayServer(options = {}) {
         ttsProvider: langProfile.ttsProvider,
         transcriptionProvider: langProfile.transcriptionProvider,
         language: langProfile.language,
-        customParameters: { environment: 'production-triage', dtmfMenu: '1=ack,2=page,9=escalate' },
+        interruptSensitivity: sensitivity,
+        hints: SRE_RECOGNITION_HINTS,
+        actionUrl: `https://${host}/twiml/status`,
+        customParameters: { environment: 'production-triage', dtmfMenu: '0=help,1=ack,2=page,9=escalate' },
       });
       res.writeHead(200, {
         ...SECURITY_HEADERS,

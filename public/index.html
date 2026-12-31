@@ -165,7 +165,7 @@
   <header>
     <div class="brand">
       <h1>RelayOps Voice Dispatch</h1>
-      <span class="badge">Twilio ConversationRelay v0.4.0</span>
+      <span class="badge">Twilio ConversationRelay v0.5.0</span>
     </div>
     <div id="wsStatus" class="muted">WebSocket: Disconnected</div>
   </header>
@@ -183,6 +183,11 @@
           <option value="fr-FR">fr-FR (Francais)</option>
           <option value="ja-JP">ja-JP (Japanese)</option>
         </select>
+        <select id="sensitivitySelect" aria-label="Barge-In Sensitivity">
+          <option value="medium">Interrupt: medium</option>
+          <option value="high">Interrupt: high</option>
+          <option value="low">Interrupt: low</option>
+        </select>
       </div>
       <div class="row">
         <button class="preset" data-prompt="Payments API is returning 500s and checkout timeouts are spiking">Payments Outage</button>
@@ -191,6 +196,7 @@
         <button class="preset" data-prompt="Escalate to human incident commander">Escalate Call</button>
       </div>
       <div class="row">
+        <button class="dtmf" data-digit="0">DTMF 0 (Repeat/Help)</button>
         <button class="dtmf" data-digit="1">DTMF 1 (Ack)</button>
         <button class="dtmf" data-digit="2">DTMF 2 (Page Backup)</button>
         <button class="dtmf" data-digit="9">DTMF 9 (Transfer/End)</button>
@@ -200,6 +206,11 @@
         <button type="submit" class="primary">Send Voice Prompt</button>
       </form>
       <div id="transcript" class="transcript"></div>
+      <div class="row" style="margin-top: 12px; align-items: center; justify-content: space-between;">
+        <span class="muted">Outbound Dispatch &amp; Call Status</span>
+        <button id="btnOutboundDryRun" type="button">Outbound Dry-Run (+15550109999)</button>
+      </div>
+      <div id="outboundResult" class="trace-list muted">Ready to preview Twilio Calls API dispatch + StatusCallback URL.</div>
     </section>
 
     <section class="card">
@@ -225,7 +236,8 @@
         <button type="button" class="filter-btn" data-status="RESOLVED">RESOLVED</button>
       </div>
       <div id="ticketsList" class="muted">No incidents opened yet.</div>
-      <h2 style="margin-top: 14px;">3. Agentic Tool Execution Trace</h2>
+      <h2 style="margin-top: 14px;">3. Active Sessions &amp; Agentic Tool Trace</h2>
+      <div id="sessionEvents" class="trace-list muted">No active WebSocket sessions or StatusCallback events yet.</div>
       <div id="toolTrace" class="trace-list muted">Waiting for voice or DTMF tool calls...</div>
       <h2 style="margin-top: 14px;">4. Generated TwiML Webhook (<code>/twiml/voice</code>)</h2>
       <pre id="twimlPreview">Loading TwiML...</pre>

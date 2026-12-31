@@ -35,11 +35,21 @@ export const LANGUAGE_PROFILES = {
   },
 };
 
+export const SRE_RECOGNITION_HINTS =
+  'payments-api,auth-gateway,llm-inference-cluster,orders-postgres-primary,vLLM,pgBouncer,SEV-1,SEV-2,SEV-3,INC-101,INC-102,acknowledge,resolve,escalate';
+
+const ALLOWED_INTERRUPT_SENSITIVITY = new Set(['low', 'medium', 'high']);
+
 /**
  * Resolves a requested locale code against allowlisted ConversationRelay voice profiles.
  */
 export function resolveLanguageProfile(lang = 'en-US') {
   return LANGUAGE_PROFILES[lang] || LANGUAGE_PROFILES['en-US'];
+}
+
+export function resolveInterruptSensitivity(value = 'medium') {
+  const norm = String(value || 'medium').trim().toLowerCase();
+  return ALLOWED_INTERRUPT_SENSITIVITY.has(norm) ? norm : 'medium';
 }
 
 /**
@@ -66,6 +76,9 @@ export function buildConversationRelayTwiml({
   language = 'en-US',
   dtmfDetection = true,
   interruptible = true,
+  interruptSensitivity = 'medium',
+  hints = SRE_RECOGNITION_HINTS,
+  actionUrl = '',
   customParameters = {},
 }) {
   const paramLines = Object.entries(customParameters)
@@ -85,13 +98,21 @@ export function buildConversationRelayTwiml({
     `language="${escapeXml(language)}"`,
     `dtmfDetection="${dtmfDetection ? 'true' : 'false'}"`,
     `interruptible="${interruptible ? 'true' : 'false'}"`,
-  ].join(' ');
-
-  if (!paramLines) {
-    return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay ${attrs} />\n  </Connect>\n</Response>\n`;
+    `interruptSensitivity="${escapeXml(resolveInterruptSensitivity(interruptSensitivity))}"`,
+  ];
+  if (hints) {
+    attrs.push(`hints="${escapeXml(hints)}"`);
   }
 
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay ${attrs}>\n${paramLines}\n    </ConversationRelay>\n  </Connect>\n</Response>\n`;
+  const connectOpen = actionUrl
+    ? `<Connect action="${escapeXml(actionUrl)}">`
+    : '<Connect>';
+
+  if (!paramLines) {
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  ${connectOpen}\n    <ConversationRelay ${attrs.join(' ')} />\n  </Connect>\n</Response>\n`;
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  ${connectOpen}\n    <ConversationRelay ${attrs.join(' ')}>\n${paramLines}\n    </ConversationRelay>\n  </Connect>\n</Response>\n`;
 }
 
 /**

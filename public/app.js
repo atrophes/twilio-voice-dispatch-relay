@@ -10,7 +10,10 @@ const mTickets = document.getElementById('mTickets');
 const mTools = document.getElementById('mTools');
 const serviceGrid = document.getElementById('serviceGrid');
 const toolTraceEl = document.getElementById('toolTrace');
+const sessionEventsEl = document.getElementById('sessionEvents');
 const langSelect = document.getElementById('langSelect');
+const sensitivitySelect = document.getElementById('sensitivitySelect');
+const outboundResultEl = document.getElementById('outboundResult');
 
 let ws = null;
 let streamLineEl = null;
@@ -109,14 +112,35 @@ async function refreshState() {
         toolTraceEl.appendChild(row);
       }
     }
+
+    const sessionRows = (data.activeSessions || []).slice(0, 4).map(
+      (s) => `SESSION ${s.sessionId} [${s.language}] turns=${s.turns} interrupts=${s.interruptedCount}${s.ended ? ' (ENDED)' : ''}`
+    );
+    const callRows = (data.callEvents || []).slice(0, 4).map(
+      (c) => `${c.id} ${c.callSid} -> ${c.callStatus}${c.durationSec !== null ? ` (${c.durationSec}s)` : ''}`
+    );
+    const combinedEvents = [...sessionRows, ...callRows];
+    if (!combinedEvents.length) {
+      sessionEventsEl.textContent = 'No active WebSocket sessions or StatusCallback events yet.';
+    } else {
+      sessionEventsEl.innerHTML = '';
+      for (const text of combinedEvents) {
+        const row = document.createElement('div');
+        row.className = 'trace-row';
+        row.textContent = text;
+        sessionEventsEl.appendChild(row);
+      }
+    }
   } catch {
     // ignore transient poll errors
   }
 }
 
-async function loadTwiml(lang = 'en-US') {
+async function loadTwiml(lang = langSelect.value || 'en-US', sensitivity = sensitivitySelect.value || 'medium') {
   try {
-    const res = await fetch(`/api/twiml-preview?lang=${encodeURIComponent(lang)}`);
+    const res = await fetch(
+      `/api/twiml-preview?lang=${encodeURIComponent(lang)}&sensitivity=${encodeURIComponent(sensitivity)}`
+    );
     twimlPreview.textContent = await res.text();
   } catch {
     twimlPreview.textContent = 'Unable to load TwiML preview.';
@@ -239,12 +263,33 @@ for (const btn of document.querySelectorAll('.filter-btn')) {
   });
 }
 
+document.getElementById('btnOutboundDryRun').addEventListener('click', async () => {
+  const res = await fetch('/api/calls/outbound', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      to: '+15550109999',
+      lang: langSelect.value || 'en-US',
+      interruptSensitivity: sensitivitySelect.value || 'medium',
+    }),
+  });
+  const data = await res.json();
+  outboundResultEl.textContent = data.ok
+    ? `Dry-Run OK -> TwiML: ${data.twimlUrl} | StatusCallback: ${data.statusCallbackUrl}`
+    : `Outbound error: ${data.error || res.status}`;
+  refreshState();
+});
+
 langSelect.addEventListener('change', () => {
   const lang = langSelect.value;
-  loadTwiml(lang);
+  loadTwiml(lang, sensitivitySelect.value);
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'control_language', language: lang }));
   }
+});
+
+sensitivitySelect.addEventListener('change', () => {
+  loadTwiml(langSelect.value, sensitivitySelect.value);
 });
 
 promptForm.addEventListener('submit', (e) => {

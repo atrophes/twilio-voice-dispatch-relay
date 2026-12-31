@@ -6,6 +6,77 @@
 
 const MAX_PROMPT_BUFFER_CHARS = 16 * 1024;
 const MAX_TRANSCRIPT_TURNS = 200;
+const ALLOWED_LANGUAGES = new Set(['en-US', 'es-ES', 'fr-FR', 'ja-JP']);
+
+const LOCALIZED_TEMPLATES = {
+  'en-US': {
+    ackPrefix: 'Got it, pivoting now. ',
+    ticketCreated: ({ id, severity, service, status, p99Ms, runbook }) =>
+      `Logged ${severity} ticket ${id} for ${service}, currently ${status} at ${p99Ms} milliseconds p99. ${runbook} Press 1 to acknowledge or 9 to escalate.`,
+    ticketResolved: ({ id, service }) =>
+      `Ticket ${id} for ${service} is now marked resolved. Anything else before we close the bridge?`,
+    ticketNotFound: ({ id }) => `Ticket ${id} was not found in the active incident ledger.`,
+    dtmfAck: ({ id, service, runbook }) =>
+      `Ticket ${id} for ${service} is now marked acknowledged. Follow runbook ${runbook}`,
+    dtmfHelp: () =>
+      'RelayOps menu: press 1 for cluster health or acknowledgment, 2 to page backup, 9 to escalate, or 0 to repeat.',
+    dtmfEscalate: () => 'Escalating call to the primary incident commander now. Goodbye.',
+  },
+  'es-ES': {
+    ackPrefix: 'Entendido, cambiando ahora. ',
+    ticketCreated: ({ id, severity, service, status, p99Ms, runbook }) =>
+      `Ticket ${severity} ${id} registrado para ${service}, estado ${status} con ${p99Ms} milisegundos p99. ${runbook} Pulsa 1 para confirmar o 9 para escalar.`,
+    ticketResolved: ({ id, service }) =>
+      `El ticket ${id} para ${service} ha sido marcado como resuelto. Algo mas antes de cerrar la llamada?`,
+    ticketNotFound: ({ id }) => `El ticket ${id} no fue encontrado en el registro activo.`,
+    dtmfAck: ({ id, service, runbook }) =>
+      `El ticket ${id} para ${service} fue confirmado. Sigue el runbook ${runbook}`,
+    dtmfHelp: () =>
+      'Menu RelayOps: pulsa 1 para salud o confirmar, 2 para alertar respaldo, 9 para escalar o 0 para repetir.',
+    dtmfEscalate: () => 'Escalando la llamada al comandante de incidentes principal ahora. Adios.',
+  },
+  'fr-FR': {
+    ackPrefix: 'Compris, je change maintenant. ',
+    ticketCreated: ({ id, severity, service, status, p99Ms, runbook }) =>
+      `Ticket ${severity} ${id} cree pour ${service}, etat ${status} a ${p99Ms} millisecondes p99. ${runbook} Appuyez sur 1 pour acquitter ou 9 pour escalader.`,
+    ticketResolved: ({ id, service }) =>
+      `Le ticket ${id} pour ${service} est marque comme resolu. Autre chose avant de fermer le pont?`,
+    ticketNotFound: ({ id }) => `Le ticket ${id} est introuvable dans le registre actif.`,
+    dtmfAck: ({ id, service, runbook }) =>
+      `Le ticket ${id} pour ${service} est acquitte. Suivez le runbook ${runbook}`,
+    dtmfHelp: () =>
+      'Menu RelayOps: appuyez sur 1 pour sante ou acquitter, 2 pour renfort, 9 pour escalader ou 0 pour repeter.',
+    dtmfEscalate: () => 'Escalade de l appel vers le responsable d incident principal. Au revoir.',
+  },
+  'ja-JP': {
+    ackPrefix: 'Ryokai shimashita, kirikaemasu. ',
+    ticketCreated: ({ id, severity, service, status, p99Ms, runbook }) =>
+      `${service} no ${severity} chiketto ${id} o sakusei shimashita. Jotai ${status}, p99 ${p99Ms} miri byo desu. ${runbook} 1 de kakunin, 9 de esukaresyon shimasu.`,
+    ticketResolved: ({ id, service }) =>
+      `${service} no chiketto ${id} o kaiketsu zumi ni shimashita. Hoka ni gozaimasu ka?`,
+    ticketNotFound: ({ id }) => `Chiketto ${id} ga mitsukarimasen deshita.`,
+    dtmfAck: ({ id, service, runbook }) =>
+      `${service} no chiketto ${id} o kakunin shimashita. Runbook ${runbook}`,
+    dtmfHelp: () =>
+      'RelayOps menyu: 1 de kakunin, 2 de backup tsuchi, 9 de esukaresyon, 0 de kurikaeshi desu.',
+    dtmfEscalate: () => 'Shuseki tantousha e esukaresyon shimasu. Shitsurei shimasu.',
+  },
+};
+
+function formatSpeech(lang, key, vars = {}) {
+  const table = LOCALIZED_TEMPLATES[lang] || LOCALIZED_TEMPLATES['en-US'];
+  const fn = table[key] ?? LOCALIZED_TEMPLATES['en-US'][key];
+  return typeof fn === 'function' ? fn(vars) : String(fn ?? '');
+}
+
+function sanitizeMdText(value, maxLen = 280) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[`|<>]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
 
 const SERVICE_CATALOG = {
   payments: {
@@ -44,17 +115,17 @@ const SERVICE_CATALOG = {
 
 export function detectServiceFromText(text) {
   const lower = String(text || '').toLowerCase();
-  if (/payment|checkout|stripe|billing|card/.test(lower)) return 'payments';
-  if (/auth|login|token|jwt|oauth|sso/.test(lower)) return 'auth';
-  if (/llm|gpu|inference|model|vllm|latency/.test(lower)) return 'inference';
-  if (/db|database|postgres|sql|wal|replica/.test(lower)) return 'database';
+  if (/payment|pagos|paiement|checkout|stripe|billing|card/.test(lower)) return 'payments';
+  if (/auth|login|token|jwt|oauth|sso|sesion/.test(lower)) return 'auth';
+  if (/llm|gpu|inference|model|vllm|latency|latencia/.test(lower)) return 'inference';
+  if (/db|database|base de datos|postgres|sql|wal|replica/.test(lower)) return 'database';
   return null;
 }
 
 export function detectSeverityFromText(text) {
   const lower = String(text || '').toLowerCase();
-  if (/sev1|p0|outage|down|critical|100%|500s|database/.test(lower)) return 'SEV-1';
-  if (/sev2|p1|degraded|slow|timeout|spike|elevated/.test(lower)) return 'SEV-2';
+  if (/sev1|p0|outage|down|critical|critico|caida|panne|100%|\b50[0234]s?\b|5xx|database|errores 500/.test(lower)) return 'SEV-1';
+  if (/sev2|p1|degraded|degradado|slow|lento|timeout|spike|elevated|error/.test(lower)) return 'SEV-2';
   return 'SEV-3';
 }
 
@@ -92,6 +163,7 @@ export class DispatchRelayStore {
     this.sessions = new Map();
     this.incidents = [];
     this.toolTrace = [];
+    this.callEvents = [];
     this.nextTicketNum = 101;
     this.metrics = {
       sessionsTotal: 0,
@@ -103,10 +175,27 @@ export class DispatchRelayStore {
       escalationsTotal: 0,
       textChunksSent: 0,
       toolCallsTotal: 0,
+      callStatusEventsTotal: 0,
       wsActive: 0,
       wsRejectedTotal: 0,
       rateLimitedTotal: 0,
     };
+  }
+
+  recordCallStatus({ callSid, callStatus, direction = 'inbound', durationSec = null, from = '', to = '' }) {
+    const entry = {
+      id: `CALL-${++this.metrics.callStatusEventsTotal}`,
+      at: new Date().toISOString(),
+      callSid: String(callSid || 'CA-UNKNOWN').slice(0, 64),
+      callStatus: String(callStatus || 'unknown').slice(0, 32),
+      direction: String(direction || 'inbound').slice(0, 24),
+      durationSec: durationSec !== null && Number.isFinite(Number(durationSec)) ? Number(durationSec) : null,
+      from: String(from || '').slice(0, 32),
+      to: String(to || '').slice(0, 32),
+    };
+    this.callEvents.unshift(entry);
+    if (this.callEvents.length > 50) this.callEvents.pop();
+    return entry;
   }
 
   recordToolCall({ sessionId, callSid, tool, args = {}, result = {} }) {
@@ -214,6 +303,7 @@ export class DispatchRelayStore {
       services: Object.values(SERVICE_CATALOG),
       incidents: this.incidents.slice(0, 20),
       toolTrace: this.toolTrace.slice(0, 20),
+      callEvents: this.callEvents.slice(0, 20),
       activeSessions: Array.from(this.sessions.values()).map((s) => ({
         sessionId: s.sessionId,
         callSid: s.callSid,
@@ -262,6 +352,9 @@ export class DispatchRelayStore {
       '# HELP relayops_tool_calls_total Total agentic triage tool executions',
       '# TYPE relayops_tool_calls_total counter',
       `relayops_tool_calls_total ${this.metrics.toolCallsTotal}`,
+      '# HELP relayops_call_status_events_total Total Twilio call status webhook events recorded',
+      '# TYPE relayops_call_status_events_total counter',
+      `relayops_call_status_events_total ${this.metrics.callStatusEventsTotal}`,
       '# HELP relayops_ws_active Current active ConversationRelay WebSocket connections',
       '# TYPE relayops_ws_active gauge',
       `relayops_ws_active ${this.metrics.wsActive}`,
@@ -282,7 +375,7 @@ export class DispatchRelayStore {
       '',
       `- **Generated At:** ${now}`,
       `- **Sessions:** ${this.metrics.sessionsTotal} | **Voice Prompts:** ${this.metrics.promptsTotal} | **Barge-Ins:** ${this.metrics.interruptsTotal}`,
-      `- **Tickets Created:** ${this.metrics.ticketsCreated} | **Resolved:** ${this.metrics.ticketsResolved} | **Escalations:** ${this.metrics.escalationsTotal}`,
+      `- **Tickets Created:** ${this.metrics.ticketsCreated} | **Resolved:** ${this.metrics.ticketsResolved} | **Escalations:** ${this.metrics.escalationsTotal} | **Call Status Events:** ${this.metrics.callStatusEventsTotal}`,
       '',
       '## Incident Ledger',
     ];
@@ -290,9 +383,23 @@ export class DispatchRelayStore {
       lines.push('- No incidents recorded in this session.');
     } else {
       for (const inc of this.incidents.slice(0, 20)) {
+        const extra = inc.resolutionNote
+          ? `; Resolution: ${sanitizeMdText(inc.resolutionNote, 120)}`
+          : inc.ackNote
+            ? `; Ack: ${sanitizeMdText(inc.ackNote, 120)}`
+            : '';
         lines.push(
-          `- **${inc.id}** [${inc.severity}] \`${inc.service}\` (${inc.status}) — ${inc.summary} _(On-call: ${inc.oncall}; Runbook: ${inc.runbook})_`
+          `- **${sanitizeMdText(inc.id, 32)}** [${sanitizeMdText(inc.severity, 16)}] \`${sanitizeMdText(inc.service, 64)}\` (${sanitizeMdText(inc.status, 24)}) — ${sanitizeMdText(inc.summary, 220)} _(On-call: ${sanitizeMdText(inc.oncall, 80)}; Runbook: ${sanitizeMdText(inc.runbook, 180)}${extra})_`
         );
+      }
+    }
+    lines.push('', '## Call Lifecycle Events');
+    if (this.callEvents.length === 0) {
+      lines.push('- No Twilio StatusCallback events recorded yet.');
+    } else {
+      for (const ev of this.callEvents.slice(0, 15)) {
+        const dur = ev.durationSec !== null ? ` (${ev.durationSec}s)` : '';
+        lines.push(`- \`${ev.at}\` **${sanitizeMdText(ev.callSid, 48)}** -> \`${sanitizeMdText(ev.callStatus, 24)}\`${dur}`);
       }
     }
     lines.push('', '## Recent Agentic Tool Trace');
@@ -300,7 +407,7 @@ export class DispatchRelayStore {
       lines.push('- No tool invocations recorded yet.');
     } else {
       for (const tr of this.toolTrace.slice(0, 15)) {
-        lines.push(`- \`${tr.at}\` **${tr.tool}** (${tr.callSid}) -> \`${JSON.stringify(tr.result)}\``);
+        lines.push(`- \`${tr.at}\` **${sanitizeMdText(tr.tool, 48)}** (${sanitizeMdText(tr.callSid, 48)}) -> \`${sanitizeMdText(JSON.stringify(tr.result), 200)}\``);
       }
     }
     return lines.join('\n') + '\n';
@@ -627,6 +734,12 @@ export class ConversationRelaySession {
     this.activeTimer = null;
     this.activeTimerResolve = null;
     this.activeLlmAbort = null;
+    this.lastSpokenText = '';
+    this.useLocalizedReplies = false;
+  }
+
+  #replyLang() {
+    return this.useLocalizedReplies ? this.language : 'en-US';
   }
 
   #pushTranscript(entry) {
@@ -776,12 +889,18 @@ export class ConversationRelaySession {
     this.store.metrics.dtmfTotal++;
     this.#pushTranscript({ role: 'caller', text: `[DTMF ${digit}]`, at: this.lastUpdatedAt });
 
+    if (digit === '0') {
+      this.#recordTool('repeat_menu', { digit: '0' }, { language: this.language });
+      await this.#streamSpeech(this.lastSpokenText || formatSpeech(this.#replyLang(), 'dtmfHelp'));
+      return;
+    }
+
     if (digit === '1') {
       const ack = this.store.acknowledgeLatest(this.callSid);
       if (ack) {
         this.#recordTool('acknowledge_incident', { digit: '1' }, { id: ack.id, status: ack.status });
         await this.#streamSpeech(
-          `Ticket ${ack.id} for ${ack.service} is now marked acknowledged. Follow runbook ${ack.runbook}`
+          formatSpeech(this.#replyLang(), 'dtmfAck', { id: ack.id, service: ack.service, runbook: ack.runbook })
         );
       } else {
         this.#recordTool('lookup_telemetry', { digit: '1' }, { services: Object.keys(SERVICE_CATALOG) });
@@ -812,7 +931,7 @@ export class ConversationRelaySession {
       this.ended = true;
       const openTickets = this.store.incidents.filter((i) => i.callSid === this.callSid && i.status !== 'RESOLVED').map((i) => i.id);
       this.#recordTool('trigger_handoff', { reason: 'dtmf_escalation' }, { openTickets });
-      await this.#streamSpeech('Escalating call to the primary incident commander now. Goodbye.');
+      await this.#streamSpeech(formatSpeech(this.#replyLang(), 'dtmfEscalate'));
       this.ws.sendJson({
         type: 'end',
         handoffData: JSON.stringify({
@@ -825,13 +944,14 @@ export class ConversationRelaySession {
       return;
     }
 
-    await this.#streamSpeech(`Received keypad ${digit}. Press 1 for health or acknowledgment, 2 to page backup, or 9 to escalate.`);
+    await this.#streamSpeech(`Received keypad ${digit}. ${formatSpeech(this.#replyLang(), 'dtmfHelp')}`);
   }
 
   async #switchLanguage(targetLang) {
     const allowed = new Set(['en-US', 'es-ES', 'fr-FR', 'ja-JP']);
     const lang = allowed.has(targetLang) ? targetLang : 'en-US';
     this.language = lang;
+    this.useLocalizedReplies = true;
     this.ws.sendJson({
       type: 'language',
       ttsLanguage: lang,
@@ -861,6 +981,14 @@ export class ConversationRelaySession {
     const fullPrompt = this.promptBuffer;
     this.promptBuffer = '';
     if (!fullPrompt) return;
+
+    const detectedSwitch = detectLanguageSwitch(fullPrompt);
+    if (!detectedSwitch && ALLOWED_LANGUAGES.has(msg.lang)) {
+      this.language = msg.lang;
+      if (msg.lang !== 'en-US') {
+        this.useLocalizedReplies = true;
+      }
+    }
 
     this.store.metrics.promptsTotal++;
     this.#pushTranscript({ role: 'caller', text: fullPrompt, at: this.lastUpdatedAt });
@@ -901,25 +1029,26 @@ export class ConversationRelaySession {
 
     const interruptedContext = this.lastInterruptedUtterance;
     this.lastInterruptedUtterance = '';
-    const ackPrefix = interruptedContext ? 'Got it, pivoting now. ' : '';
+    const replyLang = this.#replyLang();
+    const ackPrefix = interruptedContext ? formatSpeech(replyLang, 'ackPrefix') : '';
 
     const lower = fullPrompt.toLowerCase();
-    const langTarget = detectLanguageSwitch(fullPrompt);
+    const langTarget = detectedSwitch;
     if (langTarget) {
       await this.#switchLanguage(langTarget);
       return;
     }
 
     const targetId = extractIncidentId(fullPrompt);
-    if (targetId && /(resolve|close|mitigate|fix|mark.*done)/.test(lower)) {
+    if (targetId && /(resolve|close|mitigate|fix|mark.*done|resolv|resuelv|kaiketsu)/.test(lower)) {
       const resolved = this.store.resolveIncident(targetId, `Voice resolution by caller: ${fullPrompt}`);
       if (resolved) {
         this.#recordTool('resolve_incident', { id: resolved.id }, { status: resolved.status, service: resolved.service });
         await this.#streamSpeech(
-          `${ackPrefix}Ticket ${resolved.id} for ${resolved.service} is now marked resolved. Anything else before we close the bridge?`
+          `${ackPrefix}${formatSpeech(replyLang, 'ticketResolved', { id: resolved.id, service: resolved.service })}`
         );
       } else {
-        await this.#streamSpeech(`Ticket ${targetId} was not found in the active incident ledger.`);
+        await this.#streamSpeech(formatSpeech(replyLang, 'ticketNotFound', { id: targetId }));
       }
       return;
     }
@@ -932,7 +1061,7 @@ export class ConversationRelaySession {
           `${ackPrefix}Ticket ${inc.id} is ${inc.severity} for ${inc.service}, status ${inc.status}. Assigned to ${inc.oncall}.`
         );
       } else {
-        await this.#streamSpeech(`Ticket ${targetId} was not found.`);
+        await this.#streamSpeech(formatSpeech(replyLang, 'ticketNotFound', { id: targetId }));
       }
       return;
     }
@@ -1000,7 +1129,14 @@ export class ConversationRelaySession {
       });
       this.#recordTool('open_incident', { service: svc.name, severity }, { id: ticket.id });
       await this.#streamSpeech(
-        `${ackPrefix}Logged ${ticket.severity} ticket ${ticket.id} for ${svc.name}, currently ${svc.status} at ${svc.p99Ms} milliseconds p99. ${svc.runbook} Press 1 to acknowledge or 9 to escalate.`
+        `${ackPrefix}${formatSpeech(replyLang, 'ticketCreated', {
+          id: ticket.id,
+          severity: ticket.severity,
+          service: svc.name,
+          status: svc.status,
+          p99Ms: svc.p99Ms,
+          runbook: svc.runbook,
+        })}`
       );
       return;
     }
@@ -1060,9 +1196,11 @@ export class ConversationRelaySession {
       }
     }
     if (gen === this.activeStreamGen) {
+      const spoken = spokenParts.join('').trim();
+      this.lastSpokenText = spoken;
       this.#pushTranscript({
         role: 'agent',
-        text: spokenParts.join('').trim(),
+        text: spoken,
         at: new Date().toISOString(),
       });
     }

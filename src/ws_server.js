@@ -109,10 +109,20 @@ export class MinimalWsSocket {
       const b0 = this.buffer[0];
       const b1 = this.buffer[1];
       const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
       let offset = 2;
+
+      if (rsv !== 0) {
+        this.close(1002, 'non-zero RSV bits without extension');
+        return;
+      }
+      if (!masked) {
+        this.close(1002, 'unmasked client frame');
+        return;
+      }
 
       if (len === 126) {
         if (this.buffer.length < 4) return;
