@@ -112,6 +112,20 @@ function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
   });
 }
 
+function parseFormParamsForSignature(rawBody) {
+  const params = {};
+  for (const [key, value] of new URLSearchParams(rawBody)) {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) {
+      params[key] = value;
+    } else if (Array.isArray(params[key])) {
+      params[key].push(value);
+    } else {
+      params[key] = [params[key], value];
+    }
+  }
+  return params;
+}
+
 async function readOptionalJsonBody(req, res) {
   let rawBody = '';
   try {
@@ -549,9 +563,11 @@ export function createRelayServer(options = {}) {
         return;
       }
       let postParams = {};
+      let signatureParams = postParams;
       const contentType = req.headers['content-type'] || '';
       if (contentType.includes('application/x-www-form-urlencoded')) {
         postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
+        signatureParams = parseFormParamsForSignature(rawBody);
       } else if (rawBody.trim()) {
         try {
           const parsed = JSON.parse(rawBody);
@@ -560,6 +576,7 @@ export function createRelayServer(options = {}) {
             return;
           }
           postParams = parsed;
+          signatureParams = postParams;
         } catch {
           sendJson(res, 400, { error: 'invalid_json' }, { Connection: 'close' });
           return;
@@ -568,7 +585,7 @@ export function createRelayServer(options = {}) {
       if (authToken) {
         const sig = req.headers['x-twilio-signature'];
         const extUrl = resolveExternalRequestUrl(req, { trustProxy });
-        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
+        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams: signatureParams, rawBody })) {
           sendJson(res, 403, { error: 'invalid_twilio_signature' });
           return;
         }
@@ -637,6 +654,7 @@ export function createRelayServer(options = {}) {
     if (pathname === '/twiml/voice' && (req.method === 'POST' || isGetOrHead)) {
       let rawBody = '';
       let postParams = {};
+      let signatureParams = postParams;
       if (req.method === 'POST') {
         try {
           rawBody = await readRequestBody(req);
@@ -651,6 +669,7 @@ export function createRelayServer(options = {}) {
         const contentType = req.headers['content-type'] || '';
         if (contentType.includes('application/x-www-form-urlencoded')) {
           postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
+          signatureParams = parseFormParamsForSignature(rawBody);
         } else if (contentType.includes('application/json') && rawBody.trim()) {
           try {
             const parsed = JSON.parse(rawBody);
@@ -659,6 +678,7 @@ export function createRelayServer(options = {}) {
               return;
             }
             postParams = parsed;
+            signatureParams = postParams;
           } catch {
             sendJson(res, 400, { error: 'invalid_json' }, { Connection: 'close' });
             return;
@@ -669,7 +689,7 @@ export function createRelayServer(options = {}) {
       if (authToken) {
         const sig = req.headers['x-twilio-signature'];
         const extUrl = resolveExternalRequestUrl(req, { trustProxy });
-        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
+        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams: signatureParams, rawBody })) {
           sendJson(res, 403, { error: 'invalid_twilio_signature' });
           return;
         }

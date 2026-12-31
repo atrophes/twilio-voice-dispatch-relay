@@ -56,7 +56,24 @@ export function resolveInterruptSensitivity(value = 'medium') {
  * Escapes XML special characters for safe TwiML attribute and text interpolation.
  */
 export function escapeXml(value) {
-  return String(value ?? '')
+  let xmlSafe = '';
+  for (const char of String(value ?? '')) {
+    const codePoint = char.codePointAt(0);
+    // XML 1.0 permits tab, LF, CR, and the ranges below only. Removing other
+    // code points prevents a validly escaped attribute from becoming invalid
+    // TwiML (for example, when a webhook field contains a NUL byte).
+    if (
+      codePoint === 0x09 ||
+      codePoint === 0x0a ||
+      codePoint === 0x0d ||
+      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
+      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
+      (codePoint >= 0x10000 && codePoint <= 0x10ffff)
+    ) {
+      xmlSafe += char;
+    }
+  }
+  return xmlSafe
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -166,10 +183,52 @@ export function computeTwilioSignature(authToken, fullUrl, postParams = {}) {
   const keys = Object.keys(postParams).sort();
   let payload = String(fullUrl);
   for (const key of keys) {
-    const val = postParams[key];
-    payload += `${key}${val ?? ''}`;
+    const raw = postParams[key];
+    const values = Array.isArray(raw) ? raw : [raw];
+    // Twilio canonicalizes repeated form values as sorted, de-duplicated
+    // strings. Scalar values retain the usual one-value behavior.
+    for (const val of [...new Set(values.map((item) => String(item ?? '')))].sort()) {
+      payload += `${key}${val}`;
+    }
   }
   return crypto.createHmac('sha1', authToken).update(payload, 'utf8').digest('base64');
+}
+
+function withAuthorityPort(fullUrl, port) {
+  const match = String(fullUrl).match(/^([a-z][a-z\d+.-]*:\/\/)([^/?#]*)(.*)$/i);
+  if (!match) return null;
+  const authority = match[2];
+  if (authority.includes('@')) return null;
+  let host = authority;
+  if (host.startsWith('[')) {
+    const close = host.indexOf(']');
+    if (close === -1) return null;
+    host = host.slice(0, close + 1);
+  } else {
+    const colon = host.lastIndexOf(':');
+    if (colon !== -1 && /^\d+$/.test(host.slice(colon + 1))) {
+      host = host.slice(0, colon);
+    }
+  }
+  return `${match[1]}${host}${port ? `:${port}` : ''}${match[3]}`;
+}
+
+function signatureUrlCandidates(fullUrl) {
+  const candidates = [String(fullUrl)];
+  let parsed;
+  try {
+    parsed = new URL(fullUrl);
+  } catch {
+    return candidates;
+  }
+  const defaultPort = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? '443' : '80';
+  const withoutPort = withAuthorityPort(fullUrl, '');
+  const hasExplicitPort = withoutPort !== String(fullUrl);
+  const withDefaultPort = hasExplicitPort ? null : withAuthorityPort(fullUrl, defaultPort);
+  for (const candidate of [withoutPort, withDefaultPort]) {
+    if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
+  }
+  return candidates;
 }
 
 /**
@@ -192,15 +251,11 @@ export function verifyTwilioSignature({
     const bodyShaParam = parsedUrl.searchParams.get('bodySHA256');
     if (bodyShaParam !== null && rawBody !== null) {
       const actualHex = crypto.createHash('sha256').update(String(rawBody), 'utf8').digest('hex');
-      const actualB64 = crypto.createHash('sha256').update(String(rawBody), 'utf8').digest('base64');
       const provided = String(bodyShaParam).trim();
       const matchesHex =
         provided.length === actualHex.length &&
         crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(actualHex, 'utf8'));
-      const matchesB64 =
-        provided.length === actualB64.length &&
-        crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(actualB64, 'utf8'));
-      if (!matchesHex && !matchesB64) {
+      if (!matchesHex) {
         return false;
       }
       paramsForSig = {};
@@ -209,13 +264,15 @@ export function verifyTwilioSignature({
     return false;
   }
 
-  const expected = computeTwilioSignature(authToken, fullUrl, paramsForSig);
   const a = Buffer.from(String(signatureHeader).trim(), 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) {
-    return false;
+  for (const candidateUrl of signatureUrlCandidates(fullUrl)) {
+    const expected = computeTwilioSignature(authToken, candidateUrl, paramsForSig);
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
   }
-  return crypto.timingSafeEqual(a, b);
+  return false;
 }
 
 /**

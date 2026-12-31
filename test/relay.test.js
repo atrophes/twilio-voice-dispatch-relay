@@ -7,6 +7,7 @@ import { encodeWsFrame, MAX_MESSAGE_BYTES } from '../src/ws_server.js';
 import {
   buildConversationRelayTwiml,
   computeTwilioSignature,
+  escapeXml,
   verifyTwilioSignature,
 } from '../src/twilio_security.js';
 
@@ -327,6 +328,20 @@ test('9. Body size limit returns 413 and JSON Twilio bodySHA256 signature verifi
       body: payload,
     });
     assert.equal(badRes.status, 403);
+
+    const b64Sha = crypto.createHash('sha256').update(payload, 'utf8').digest('base64');
+    const b64Url = `${baseHttp}/twiml/voice?bodySHA256=${encodeURIComponent(b64Sha)}`;
+    const b64Sig = computeTwilioSignature(authToken, b64Url, {});
+    const b64Res = await fetch(b64Url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': b64Sig,
+      },
+      body: payload,
+    });
+    assert.equal(b64Res.status, 403);
   } finally {
     server.close();
   }
@@ -1366,6 +1381,63 @@ test('28. DTMF 1 isolates calls from stealing peer voice tickets, retains closed
     const detail = await (await fetch(`${baseHttp}/api/incidents/${hoTicket.id}`)).json();
     assert.equal(detail.ok, true);
     assert.equal(detail.transcript.some((t) => t.text.includes('All set thanks')), true);
+  } finally {
+    server.close();
+  }
+});
+
+test('29. Twilio canonicalization sorts and de-duplicates repeated form values', () => {
+  const token = 'canonical-test-token';
+  const url = 'https://relay.example.test/twiml/status';
+  const params = { Tag: ['z', 'a', 'z'], CallSid: 'CA-CANONICAL' };
+  const expectedPayload = `${url}CallSidCA-CANONICALTagaTagz`;
+  const expected = crypto.createHmac('sha1', token).update(expectedPayload, 'utf8').digest('base64');
+  assert.equal(computeTwilioSignature(token, url, params), expected);
+  assert.equal(verifyTwilioSignature({
+    authToken: token,
+    signatureHeader: expected,
+    fullUrl: url,
+    postParams: params,
+  }), true);
+});
+
+test('30. Twilio signature verification accepts standard proxy port variants', () => {
+  const token = 'proxy-port-test-token';
+  const signedUrl = 'https://relay.example.test/twiml/voice';
+  const requestUrl = 'https://relay.example.test:443/twiml/voice';
+  const signature = computeTwilioSignature(token, signedUrl, {});
+  assert.equal(verifyTwilioSignature({
+    authToken: token,
+    signatureHeader: signature,
+    fullUrl: requestUrl,
+  }), true);
+});
+
+test('31. XML escaping removes XML 1.0-invalid controls while preserving valid Unicode', () => {
+  const escaped = escapeXml('ok\u0000\u0001\u000b\u000c\u000e\u001f\ufffe\uffff & < > " \' emoji 😀');
+  assert.equal(escaped, 'ok &amp; &lt; &gt; &quot; &apos; emoji 😀');
+  assert.doesNotMatch(escaped, /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/);
+});
+
+test('32. Signed form webhooks retain duplicate fields for HMAC validation', async () => {
+  const token = 'duplicate-form-test-token';
+  const { server, baseHttp } = await startTestServer({ twilioAuthToken: token });
+  try {
+    const url = `${baseHttp}/twiml/voice`;
+    const params = { CallSid: 'CA-DUPLICATE', Tag: ['z', 'a', 'z'] };
+    const body = 'CallSid=CA-DUPLICATE&Tag=z&Tag=a&Tag=z';
+    const signature = computeTwilioSignature(token, url, params);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': signature,
+      },
+      body,
+    });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /CA-DUPLICATE/);
   } finally {
     server.close();
   }

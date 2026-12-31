@@ -15,7 +15,6 @@ async function runCaller(idx) {
     const sendNext = () => {
       if (turnsDone >= TURNS_PER_CALL) {
         ws.close();
-        resolve();
         return;
       }
       ws.send(
@@ -37,6 +36,7 @@ async function runCaller(idx) {
         sendNext();
       }
     });
+    ws.addEventListener('close', resolve);
     ws.addEventListener('error', reject);
   });
 }
@@ -45,9 +45,22 @@ const t0 = performance.now();
 await Promise.all(Array.from({ length: CONCURRENT_CALLS }, (_, i) => runCaller(i)));
 const elapsedMs = performance.now() - t0;
 const totalTurns = CONCURRENT_CALLS * TURNS_PER_CALL;
+if (
+  store.metrics.ticketsCreated !== totalTurns ||
+  store.metrics.textChunksSent !== totalTurns * 4 ||
+  store.metrics.wsActive !== 0
+) {
+  server.close();
+  throw new Error(
+    `benchmark invariant failed: tickets=${store.metrics.ticketsCreated}, ` +
+      `chunks=${store.metrics.textChunksSent}, wsActive=${store.metrics.wsActive}`
+  );
+}
 
 console.log(
   JSON.stringify({
+    verified: true,
+    node_version: process.version,
     concurrent_calls: CONCURRENT_CALLS,
     total_turns: totalTurns,
     tickets_created: store.metrics.ticketsCreated,
