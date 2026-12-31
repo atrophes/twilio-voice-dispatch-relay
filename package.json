@@ -1,0 +1,16 @@
+{
+  "name": "twilio-voice-dispatch-relay",
+  "version": "1.0.0",
+  "description": "Zero-dependency Twilio ConversationRelay voice AI incident triage and dispatch agent with X-Twilio-Signature verification, barge-in interruption, DTMF routing, and live browser WebSocket studio.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "bench": "node bench.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}

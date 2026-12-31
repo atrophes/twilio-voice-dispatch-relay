@@ -1,0 +1,677 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import net from 'node:net';
+import { createRelayServer } from '../src/server.js';
+import { encodeWsFrame, MAX_MESSAGE_BYTES } from '../src/ws_server.js';
+import {
+  buildConversationRelayTwiml,
+  computeTwilioSignature,
+  verifyTwilioSignature,
+} from '../src/twilio_security.js';
+
+async function startTestServer(options = {}) {
+  const { server, store } = createRelayServer({ chunkDelayMs: 15, ...options });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    server,
+    store,
+    baseHttp: `http://127.0.0.1:${port}`,
+    baseWs: `ws://127.0.0.1:${port}`,
+  };
+}
+
+function connectWs(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    const messages = [];
+    ws.addEventListener('message', (ev) => {
+      messages.push(JSON.parse(ev.data));
+    });
+    ws.addEventListener('open', () => resolve({ ws, messages }));
+    ws.addEventListener('error', (err) => reject(err));
+  });
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('1. TwiML generation escapes XML attributes and includes ConversationRelay parameters', () => {
+  const xml = buildConversationRelayTwiml({
+    websocketUrl: 'wss://relay.example.com/ws/conversation-relay',
+    welcomeGreeting: 'Hello & welcome <caller> "today"',
+    customParameters: { team: 'sre&ops' },
+  });
+  assert.match(xml, /<ConversationRelay /);
+  assert.match(xml, /url="wss:\/\/relay\.example\.com\/ws\/conversation-relay"/);
+  assert.match(xml, /Hello &amp; welcome &lt;caller&gt; &quot;today&quot;/);
+  assert.match(xml, /<Parameter name="team" value="sre&amp;ops" \/>/);
+});
+
+test('2. X-Twilio-Signature enforces HMAC-SHA1 on /twiml/voice and rejects invalid signatures', async () => {
+  const authToken = 'test-auth-token-12345';
+  const { server, baseHttp } = await startTestServer({ twilioAuthToken: authToken });
+  try {
+    const params = { CallSid: 'CA123', From: '+15550101' };
+    const fullUrl = `${baseHttp}/twiml/voice`;
+    const body = new URLSearchParams(params).toString();
+
+    const badRes = await fetch(fullUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': 'invalid-sig',
+      },
+      body,
+    });
+    assert.equal(badRes.status, 403);
+
+    const goodSig = computeTwilioSignature(authToken, fullUrl, params);
+    assert.equal(
+      verifyTwilioSignature({ authToken, signatureHeader: goodSig, fullUrl, postParams: params }),
+      true
+    );
+
+    const okRes = await fetch(fullUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': goodSig,
+      },
+      body,
+    });
+    assert.equal(okRes.status, 200);
+    const xml = await okRes.text();
+    assert.match(xml, /<ConversationRelay /);
+    const badJsonRes = await fetch(fullUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'http',
+      },
+      body: '{invalid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+  } finally {
+    server.close();
+  }
+});
+
+test('3. ConversationRelay WebSocket setup -> prompt -> ticket creation -> DTMF ack -> DTMF 9 handoff end', async () => {
+  const { server, store, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(
+      JSON.stringify({
+        type: 'setup',
+        sessionId: 'VX-TEST-1',
+        callSid: 'CA-TEST-1',
+        from: '+15550100',
+        to: '+15550199',
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'prompt',
+        voicePrompt: 'Payments API checkout timeouts are critical',
+        last: true,
+      })
+    );
+
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const replyText = messages
+      .filter((m) => m.type === 'text')
+      .map((m) => m.token)
+      .join('');
+    assert.match(replyText, /INC-101/);
+    assert.match(replyText, /payments-api/);
+    assert.equal(store.incidents.length, 1);
+    assert.equal(store.incidents[0].severity, 'SEV-1');
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '1' }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.incidents[0].status, 'ACKNOWLEDGED');
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '9' }));
+    await waitFor(() => messages.some((m) => m.type === 'end'));
+    const endMsg = messages.find((m) => m.type === 'end');
+    const handoff = JSON.parse(endMsg.handoffData);
+    assert.equal(handoff.reason, 'dtmf_escalation');
+    assert.deepEqual(handoff.openTickets, ['INC-101']);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('4. Barge-in interrupt immediately cancels in-flight speech token stream', async () => {
+  const { server, store, baseWs } = await startTestServer({ chunkDelayMs: 60 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-INT', callSid: 'CA-INT' }));
+    ws.send(
+      JSON.stringify({
+        type: 'prompt',
+        voicePrompt: 'Payments API is returning 500 errors across checkout',
+        last: true,
+      })
+    );
+
+    await waitFor(() => messages.length >= 1);
+    ws.send(
+      JSON.stringify({
+        type: 'interrupt',
+        utteranceUntilInterrupt: 'Logged SEV-1',
+        durationUntilInterruptMs: 240,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(store.metrics.interruptsTotal, 1);
+    assert.equal(
+      messages.some((m) => m.type === 'text' && m.last === true),
+      false,
+      'stream should have halted before sending final last:true chunk'
+    );
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('5. WebSocket upgrade enforces X-Twilio-Signature when authToken is configured', async () => {
+  const authToken = 'ws-auth-token-98765';
+  const { server, baseWs } = await startTestServer({ twilioAuthToken: authToken, chunkDelayMs: 1 });
+  try {
+    await assert.rejects(
+      () => connectWs(`${baseWs}/ws/conversation-relay`, { 'X-Twilio-Signature': 'bad-sig' }),
+      /Unexpected server response|Error/i
+    );
+
+    const wsUrl = `${baseWs}/ws/conversation-relay`;
+    const validSig = computeTwilioSignature(authToken, wsUrl.replace('ws://', 'wss://'));
+    const { ws, messages } = await connectWs(wsUrl, { 'X-Twilio-Signature': validSig });
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-AUTH', callSid: 'CA-AUTH' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Check auth gateway health', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const reply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(reply, /auth-gateway is healthy/);
+    ws.close();
+  } finally {
+    server.close();
+  }
+});
+
+test('6. Multi-chunk prompt buffering + dynamic language switch emits ConversationRelay language frame', async () => {
+  const { server, store, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-LANG', callSid: 'CA-LANG' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Please switch', last: false }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'to Spanish', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'language'));
+    const langFrame = messages.find((m) => m.type === 'language');
+    assert.equal(langFrame.ttsLanguage, 'es-ES');
+    assert.equal(langFrame.transcriptionLanguage, 'es-ES');
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.sessions.get('VX-LANG').language, 'es-ES');
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('7. Voice & HTTP incident lifecycle: create -> resolve INC-101 -> export Markdown post-mortem', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-LIFE', callSid: 'CA-LIFE' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Database primary outage with 500s', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.incidents[0].id, 'INC-101');
+    assert.equal(store.incidents[0].status, 'OPEN');
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Resolve INC-101 now', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.incidents[0].status, 'RESOLVED');
+    assert.equal(store.metrics.ticketsResolved, 1);
+
+    const mdRes = await fetch(`${baseHttp}/api/export/postmortem`);
+    assert.equal(mdRes.status, 200);
+    const md = await mdRes.text();
+    assert.match(md, /INC-101/);
+    assert.match(md, /RESOLVED/);
+    assert.match(md, /resolve_incident/);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('8. HTTP /api/incidents/:id/resolve, /twiml/voice?lang=es-ES, and Prometheus /metrics work', async () => {
+  const { server, store, baseHttp } = await startTestServer({ chunkDelayMs: 1 });
+  try {
+    const t = store.createTicket({ serviceKey: 'inference', severity: 'SEV-2', summary: 'vLLM spike', callSid: 'CA-M1' });
+    const res = await fetch(`${baseHttp}/api/incidents/${t.id}/resolve`, { method: 'POST' });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.incident.status, 'RESOLVED');
+
+    const miss = await fetch(`${baseHttp}/api/incidents/INC-9999/resolve`, { method: 'POST' });
+    assert.equal(miss.status, 404);
+
+    const twimlRes = await fetch(`${baseHttp}/twiml/voice?lang=es-ES`, { method: 'POST' });
+    assert.equal(twimlRes.status, 200);
+    const xml = await twimlRes.text();
+    assert.match(xml, /language="es-ES"/);
+
+    const metricsRes = await fetch(`${baseHttp}/metrics`);
+    assert.equal(metricsRes.status, 200);
+    const metricsTxt = await metricsRes.text();
+    assert.match(metricsTxt, /relayops_tickets_resolved_total 1/);
+    assert.match(metricsTxt, /relayops_tickets_open 0/);
+  } finally {
+    server.close();
+  }
+});
+
+test('9. Body size limit returns 413 and JSON Twilio bodySHA256 signature verification works', async () => {
+  const authToken = 'json-webhook-secret';
+  const { server, baseHttp } = await startTestServer({ twilioAuthToken: authToken });
+  try {
+    const hugeBody = JSON.stringify({ pad: 'x'.repeat(300 * 1024) });
+    const tooLargeRes = await fetch(`${baseHttp}/twiml/voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: hugeBody,
+    });
+    assert.equal(tooLargeRes.status, 413);
+
+    const payload = JSON.stringify({ CallSid: 'CA-JSON-1', From: '+15550107777' });
+    const shaHex = crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+    const urlWithSha = `${baseHttp}/twiml/voice?bodySHA256=${shaHex}`;
+    const sig = computeTwilioSignature(authToken, urlWithSha, {});
+    const okRes = await fetch(urlWithSha, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': sig,
+      },
+      body: payload,
+    });
+    assert.equal(okRes.status, 200);
+    const xml = await okRes.text();
+    assert.match(xml, /CA-JSON-1/);
+
+    const badShaUrl = `${baseHttp}/twiml/voice?bodySHA256=${'0'.repeat(64)}`;
+    const badShaSig = computeTwilioSignature(authToken, badShaUrl, {});
+    const badRes = await fetch(badShaUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'http',
+        'X-Twilio-Signature': badShaSig,
+      },
+      body: payload,
+    });
+    assert.equal(badRes.status, 403);
+  } finally {
+    server.close();
+  }
+});
+
+test('10. Webhook alert ingestion, status/severity filtering, HTTP acknowledge, and outbound dryRun work', async () => {
+  const { server, baseHttp } = await startTestServer({ chunkDelayMs: 1 });
+  try {
+    const createRes = await fetch(`${baseHttp}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceKey: 'database',
+        severity: 'SEV-1',
+        summary: 'Replica WAL lag exceeded 15s',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.incident.id, 'INC-101');
+    assert.equal(created.incident.status, 'OPEN');
+
+    const listOpen = await fetch(`${baseHttp}/api/incidents?status=OPEN&severity=SEV-1`);
+    const listData = await listOpen.json();
+    assert.equal(listData.count, 1);
+
+    const ackRes = await fetch(`${baseHttp}/api/incidents/INC-101/acknowledge`, { method: 'POST' });
+    assert.equal(ackRes.status, 200);
+    const ackData = await ackRes.json();
+    assert.equal(ackData.incident.status, 'ACKNOWLEDGED');
+
+    const listAck = await fetch(`${baseHttp}/api/incidents?status=ACKNOWLEDGED`);
+    assert.equal((await listAck.json()).count, 1);
+
+    const outboundRes = await fetch(`${baseHttp}/api/calls/outbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '+15550109999', lang: 'es-ES' }),
+    });
+    assert.equal(outboundRes.status, 200);
+    const outbound = await outboundRes.json();
+    assert.equal(outbound.dryRun, true);
+    assert.match(outbound.twimlUrl, /lang=es-ES/);
+  } finally {
+    server.close();
+  }
+});
+
+test('11. OpenAI-compatible multi-turn tool calling executes open_incident and switch_language', async () => {
+  let turn = 0;
+  const mockFetch = async () => {
+    turn++;
+    if (turn === 1) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [
+              {
+                message: {
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'tc-1',
+                      function: {
+                        name: 'open_incident',
+                        arguments: JSON.stringify({
+                          serviceKey: 'inference',
+                          severity: 'SEV-1',
+                          summary: 'vLLM OOM on node-4',
+                        }),
+                      },
+                    },
+                    {
+                      id: 'tc-2',
+                      function: {
+                        name: 'switch_language',
+                        arguments: JSON.stringify({ language: 'fr-FR' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        },
+      };
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: 'Incident INC-101 opened for GPU inference cluster in French.' } }],
+        };
+      },
+    };
+  };
+
+  const { server, store, baseWs } = await startTestServer({
+    chunkDelayMs: 1,
+    openAiKey: 'mock-key-for-test',
+    fetchImpl: mockFetch,
+  });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-LLM', callSid: 'CA-LLM' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'vLLM is crashing in French please', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.incidents.length, 1);
+    assert.equal(store.incidents[0].service, 'llm-inference-cluster');
+    assert.equal(messages.some((m) => m.type === 'language' && m.ttsLanguage === 'fr-FR'), true);
+    const reply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(reply, /INC-101/);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('12. Barge-in preserves utteranceUntilInterrupt context and setup seeds customParameters.lang', async () => {
+  const { server, store, baseWs } = await startTestServer({ chunkDelayMs: 60 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(
+      JSON.stringify({
+        type: 'setup',
+        sessionId: 'VX-CTX',
+        callSid: 'CA-CTX',
+        customParameters: { lang: 'ja-JP' },
+      })
+    );
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Payments checkout failing', last: true }));
+    await waitFor(() => messages.length >= 1);
+    ws.send(
+      JSON.stringify({
+        type: 'interrupt',
+        utteranceUntilInterrupt: 'Logged SEV-1 ticket',
+        durationUntilInterruptMs: 180,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(store.sessions.get('VX-CTX').language, 'ja-JP');
+    assert.equal(store.sessions.get('VX-CTX').lastInterruptedUtterance, 'Logged SEV-1 ticket');
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Check database primary', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const reply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(reply, /Got it, pivoting now\./);
+    assert.equal(store.sessions.get('VX-CTX').lastInterruptedUtterance, '');
+    assert.equal(encodeWsFrame(0x1, Buffer.from('ok')).length, 4);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('13. WebSocket single-frame MAX_MESSAGE_BYTES guard and RFC 6455 control frame bounds reject DoS frames immediately', async () => {
+  const { server, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { port } = new URL(baseWs);
+  try {
+    const closeCode = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          // Send only a masked 64-bit frame header claiming 2 MiB (> MAX_MESSAGE_BYTES) without sending body.
+          const hdr = Buffer.alloc(14);
+          hdr[0] = 0x81;
+          hdr[1] = 0x80 | 127;
+          hdr.writeBigUInt64BE(BigInt(MAX_MESSAGE_BYTES + 1024), 2);
+          sock.write(hdr);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for WS 1009 close')), 1500);
+    });
+    assert.equal(closeCode, 1009);
+
+    // Control frame (Ping 0x9) with len > 125 must fail immediately with 1002.
+    const ctrlCloseCode = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          const hdr = Buffer.alloc(8);
+          hdr[0] = 0x89; // FIN + Ping
+          hdr[1] = 0x80 | 126;
+          hdr.writeUInt16BE(200, 2);
+          sock.write(hdr);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for WS 1002 close')), 1500);
+    });
+    assert.equal(ctrlCloseCode, 1002);
+  } finally {
+    server.close();
+  }
+});
+
+test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcurrentWs 503 cap hold', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({
+    chunkDelayMs: 1,
+    rateLimitWindowMs: 5000,
+    rateLimitMaxRequests: 2,
+    maxConcurrentWs: 1,
+  });
+  let ws1;
+  try {
+    for (const path of ['/healthz', '/metrics', '/api/export/postmortem', '/']) {
+      const r = await fetch(`${baseHttp}${path}`);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(r.headers.get('x-frame-options'), 'DENY');
+    }
+    const health = await (await fetch(`${baseHttp}/healthz`)).json();
+    assert.equal(health.version, '0.4.0');
+
+    // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
+    const postInit = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serviceKey: 'auth', severity: 'SEV-3', summary: 'Check JWKS' }),
+    };
+    assert.equal((await fetch(`${baseHttp}/api/incidents`, postInit)).status, 201);
+    assert.equal((await fetch(`${baseHttp}/api/incidents`, postInit)).status, 201);
+    const limited = await fetch(`${baseHttp}/api/incidents`, postInit);
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+    assert.equal(store.metrics.rateLimitedTotal, 1);
+
+    // Concurrency cap allows 1 WS and rejects 2nd with 503 until 1st closes.
+    ({ ws: ws1 } = await connectWs(`${baseWs}/ws/conversation-relay`));
+    assert.equal(store.metrics.wsActive, 1);
+    await assert.rejects(
+      () => connectWs(`${baseWs}/ws/conversation-relay`),
+      /503|Unexpected server response|Error/i
+    );
+    assert.equal(store.metrics.wsRejectedTotal, 1);
+
+    ws1.close();
+    await waitFor(() => store.metrics.wsActive === 0);
+    const metricsTxt = await (await fetch(`${baseHttp}/metrics`)).text();
+    assert.match(metricsTxt, /relayops_rate_limited_total 1/);
+    assert.match(metricsTxt, /relayops_ws_rejected_total 1/);
+    assert.match(metricsTxt, /relayops_ws_active 0/);
+  } finally {
+    if (ws1 && ws1.readyState === WebSocket.OPEN) ws1.close();
+    server.close();
+  }
+});
+
+test('15. Barge-in interrupt during in-flight OpenAI LLM inference aborts fetch signal and suppresses stale speech', async () => {
+  let abortedObserved = false;
+  let resolveFetchStarted;
+  const fetchStarted = new Promise((r) => {
+    resolveFetchStarted = r;
+  });
+  const slowMockFetch = (_url, init) =>
+    new Promise((resolve) => {
+      resolveFetchStarted();
+      init.signal.addEventListener('abort', () => {
+        abortedObserved = true;
+        resolve({ ok: false, status: 499, async json() { return {}; } });
+      });
+    });
+
+  const { server, store, baseWs } = await startTestServer({
+    chunkDelayMs: 5,
+    openAiKey: 'mock-key-interrupt',
+    fetchImpl: slowMockFetch,
+  });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-LLM-INT', callSid: 'CA-LLM-INT' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Payments outage on cluster 1', last: true }));
+    await fetchStarted;
+    ws.send(
+      JSON.stringify({
+        type: 'interrupt',
+        utteranceUntilInterrupt: 'Hold on',
+        durationUntilInterruptMs: 120,
+      })
+    );
+    await waitFor(() => abortedObserved && store.metrics.interruptsTotal === 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(abortedObserved, true);
+    assert.equal(messages.some((m) => m.type === 'text'), false);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('16. Concurrent 10-call WebSocket + HTTP lifecycle burst preserves exact ticket count and cleans wsActive to 0', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({ chunkDelayMs: 1, maxConcurrentWs: 32 });
+  try {
+    const callers = Array.from({ length: 10 }, async (_, idx) => {
+      const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+      ws.send(JSON.stringify({ type: 'setup', sessionId: `VX-BURST-${idx}`, callSid: `CA-BURST-${idx}` }));
+      ws.send(JSON.stringify({ type: 'prompt', voicePrompt: `Payments API burst timeout ${idx}`, last: true }));
+      await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+      ws.close();
+    });
+    await Promise.all(callers);
+    await waitFor(() => store.metrics.wsActive === 0);
+    assert.equal(store.metrics.ticketsCreated, 10);
+
+    const openRes = await fetch(`${baseHttp}/api/incidents?status=OPEN`);
+    const openData = await openRes.json();
+    assert.equal(openData.count, 10);
+  } finally {
+    server.close();
+  }
+});

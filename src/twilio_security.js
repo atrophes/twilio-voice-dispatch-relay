@@ -1,0 +1,170 @@
+import crypto from 'node:crypto';
+
+export const LANGUAGE_PROFILES = {
+  'en-US': {
+    language: 'en-US',
+    voice: 'Google.en-US-Chirp3-HD-Aoede',
+    ttsProvider: 'Google',
+    transcriptionProvider: 'Deepgram',
+    greeting:
+      'RelayOps On-Call Triage connected. Describe the service or alert, or press 1 to check cluster health, 2 to page backup, or 9 to escalate.',
+  },
+  'es-ES': {
+    language: 'es-ES',
+    voice: 'Google.es-ES-Chirp3-HD-Aoede',
+    ttsProvider: 'Google',
+    transcriptionProvider: 'Deepgram',
+    greeting:
+      'RelayOps conectado. Describe la incidencia o pulsa 1 para revisar salud, 2 para alertar respaldo o 9 para escalar.',
+  },
+  'fr-FR': {
+    language: 'fr-FR',
+    voice: 'Google.fr-FR-Chirp3-HD-Aoede',
+    ttsProvider: 'Google',
+    transcriptionProvider: 'Deepgram',
+    greeting:
+      'RelayOps connecte. Decrivez l incident ou appuyez sur 1 pour verifier les services, 2 pour appeler le renfort ou 9 pour escalader.',
+  },
+  'ja-JP': {
+    language: 'ja-JP',
+    voice: 'Google.ja-JP-Chirp3-HD-Aoede',
+    ttsProvider: 'Google',
+    transcriptionProvider: 'Deepgram',
+    greeting:
+      'RelayOps ni setsuzoku shimashita. Shogai naiyo o ohanashi kudasai. 1 de kakunin, 2 de backup tsuchi, 9 de esukaresyon shimasu.',
+  },
+};
+
+/**
+ * Resolves a requested locale code against allowlisted ConversationRelay voice profiles.
+ */
+export function resolveLanguageProfile(lang = 'en-US') {
+  return LANGUAGE_PROFILES[lang] || LANGUAGE_PROFILES['en-US'];
+}
+
+/**
+ * Escapes XML special characters for safe TwiML attribute and text interpolation.
+ */
+export function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Builds a Twilio ConversationRelay TwiML response.
+ */
+export function buildConversationRelayTwiml({
+  websocketUrl,
+  welcomeGreeting = 'RelayOps On-Call Triage connected. Describe the service or alert, or press 1 to check cluster health, 2 to page backup, or 9 to escalate.',
+  voice = 'Google.en-US-Chirp3-HD-Aoede',
+  ttsProvider = 'Google',
+  transcriptionProvider = 'Deepgram',
+  language = 'en-US',
+  dtmfDetection = true,
+  interruptible = true,
+  customParameters = {},
+}) {
+  const paramLines = Object.entries(customParameters)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(
+      ([k, v]) =>
+        `      <Parameter name="${escapeXml(k)}" value="${escapeXml(v)}" />`
+    )
+    .join('\n');
+
+  const attrs = [
+    `url="${escapeXml(websocketUrl)}"`,
+    `welcomeGreeting="${escapeXml(welcomeGreeting)}"`,
+    `ttsProvider="${escapeXml(ttsProvider)}"`,
+    `voice="${escapeXml(voice)}"`,
+    `transcriptionProvider="${escapeXml(transcriptionProvider)}"`,
+    `language="${escapeXml(language)}"`,
+    `dtmfDetection="${dtmfDetection ? 'true' : 'false'}"`,
+    `interruptible="${interruptible ? 'true' : 'false'}"`,
+  ].join(' ');
+
+  if (!paramLines) {
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay ${attrs} />\n  </Connect>\n</Response>\n`;
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay ${attrs}>\n${paramLines}\n    </ConversationRelay>\n  </Connect>\n</Response>\n`;
+}
+
+/**
+ * Computes Twilio's canonical HMAC-SHA1 signature over URL + sorted POST params.
+ * See Twilio webhook & WebSocket handshake security specification.
+ */
+export function computeTwilioSignature(authToken, fullUrl, postParams = {}) {
+  if (!authToken) {
+    throw new Error('authToken is required to compute Twilio signature');
+  }
+  const keys = Object.keys(postParams).sort();
+  let payload = String(fullUrl);
+  for (const key of keys) {
+    const val = postParams[key];
+    payload += `${key}${val ?? ''}`;
+  }
+  return crypto.createHmac('sha1', authToken).update(payload, 'utf8').digest('base64');
+}
+
+/**
+ * Constant-time verification of the X-Twilio-Signature header.
+ * Supports both form-urlencoded sorted params and JSON webhooks with ?bodySHA256=...
+ */
+export function verifyTwilioSignature({
+  authToken,
+  signatureHeader,
+  fullUrl,
+  postParams = {},
+  rawBody = null,
+}) {
+  if (!authToken || !signatureHeader || !fullUrl) {
+    return false;
+  }
+  let paramsForSig = postParams;
+  try {
+    const parsedUrl = new URL(fullUrl);
+    const bodyShaParam = parsedUrl.searchParams.get('bodySHA256');
+    if (bodyShaParam !== null && rawBody !== null) {
+      const actualHex = crypto.createHash('sha256').update(String(rawBody), 'utf8').digest('hex');
+      const actualB64 = crypto.createHash('sha256').update(String(rawBody), 'utf8').digest('base64');
+      const provided = String(bodyShaParam).trim();
+      const matchesHex =
+        provided.length === actualHex.length &&
+        crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(actualHex, 'utf8'));
+      const matchesB64 =
+        provided.length === actualB64.length &&
+        crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(actualB64, 'utf8'));
+      if (!matchesHex && !matchesB64) {
+        return false;
+      }
+      paramsForSig = {};
+    }
+  } catch {
+    return false;
+  }
+
+  const expected = computeTwilioSignature(authToken, fullUrl, paramsForSig);
+  const a = Buffer.from(String(signatureHeader).trim(), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Reconstructs the external request URL (respecting reverse-proxy headers) for signature checks.
+ */
+export function resolveExternalRequestUrl(req, { forceProtocol = null } = {}) {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
+  const proto =
+    forceProtocol ||
+    (typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim() : 'https');
+  return `${proto}://${hostHeader}${req.url || '/'}`;
+}

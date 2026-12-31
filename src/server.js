@@ -1,0 +1,523 @@
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  buildConversationRelayTwiml,
+  resolveExternalRequestUrl,
+  resolveLanguageProfile,
+  verifyTwilioSignature,
+} from './twilio_security.js';
+import { acceptWebSocketUpgrade } from './ws_server.js';
+import {
+  ConversationRelaySession,
+  DispatchRelayStore,
+  detectServiceFromText,
+  detectSeverityFromText,
+} from './relay_agent.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const MAX_BODY_BYTES = 256 * 1024;
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+
+class SlidingWindowRateLimiter {
+  constructor({ windowMs = 10_000, maxRequests = 120 } = {}) {
+    this.windowMs = windowMs;
+    this.maxRequests = maxRequests;
+    this.buckets = new Map();
+  }
+
+  check(key, now = Date.now()) {
+    if (this.maxRequests <= 0) return { allowed: true, retryAfterSec: 0 };
+    if (this.buckets.size > 1000) {
+      for (const [k, ts] of this.buckets.entries()) {
+        if (!ts.length || ts[ts.length - 1] <= now - this.windowMs) {
+          this.buckets.delete(k);
+        }
+      }
+    }
+    const cutoff = now - this.windowMs;
+    const recent = (this.buckets.get(key) || []).filter((t) => t > cutoff);
+    if (recent.length >= this.maxRequests) {
+      const oldest = recent[0];
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
+      this.buckets.set(key, recent);
+      return { allowed: false, retryAfterSec };
+    }
+    recent.push(now);
+    this.buckets.set(key, recent);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body too large');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+function readRequestBody(req, limitBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > limitBytes) {
+        settled = true;
+        req.resume();
+        reject(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!settled) resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (!settled) reject(err);
+    });
+  });
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  const body = JSON.stringify(data, null, 2);
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+export function createRelayServer(options = {}) {
+  const store = options.store || new DispatchRelayStore();
+  const authToken = options.twilioAuthToken ?? process.env.TWILIO_AUTH_TOKEN ?? '';
+  const publicHost = options.publicHost ?? process.env.PUBLIC_RELAY_HOST ?? '';
+  const chunkDelayMs = options.chunkDelayMs ?? 12;
+  const openAiKey = options.openAiKey ?? process.env.OPENAI_API_KEY ?? '';
+  const openAiBaseUrl = options.openAiBaseUrl ?? process.env.OPENAI_BASE_URL ?? '';
+  const openAiModel = options.openAiModel ?? process.env.OPENAI_MODEL ?? '';
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const twilioAccountSid = options.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '';
+  const twilioFromNumber = options.twilioFromNumber ?? process.env.TWILIO_FROM_NUMBER ?? '';
+  const maxConcurrentWs = options.maxConcurrentWs ?? 64;
+  const rateLimiter = new SlidingWindowRateLimiter({
+    windowMs: options.rateLimitWindowMs ?? 10_000,
+    maxRequests: options.rateLimitMaxRequests ?? 120,
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const pathname = reqUrl.pathname;
+
+    if (
+      (req.method === 'POST' && pathname.startsWith('/api/')) ||
+      pathname === '/twiml/voice'
+    ) {
+      const clientKey = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+        .split(',')[0]
+        .trim();
+      const limitResult = rateLimiter.check(clientKey);
+      if (!limitResult.allowed) {
+        store.metrics.rateLimitedTotal++;
+        sendJson(
+          res,
+          429,
+          { error: 'rate_limit_exceeded', retryAfterSec: limitResult.retryAfterSec },
+          { 'Retry-After': String(limitResult.retryAfterSec) }
+        );
+        return;
+      }
+    }
+
+    if (pathname === '/favicon.ico' && req.method === 'GET') {
+      res.writeHead(204, SECURITY_HEADERS);
+      res.end();
+      return;
+    }
+
+    if (pathname === '/healthz' && req.method === 'GET') {
+      sendJson(res, 200, {
+        ok: true,
+        service: 'twilio-voice-dispatch-relay',
+        version: '0.4.0',
+        signatureRequired: Boolean(authToken),
+        llmEnabled: Boolean(openAiKey),
+        wsActive: store.metrics.wsActive,
+        maxConcurrentWs,
+      });
+      return;
+    }
+
+    if (pathname === '/metrics' && req.method === 'GET') {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(store.renderPrometheusMetrics());
+      return;
+    }
+
+    if (pathname === '/api/state' && req.method === 'GET') {
+      sendJson(res, 200, store.snapshot());
+      return;
+    }
+
+    if (pathname === '/api/incidents' && req.method === 'GET') {
+      const status = reqUrl.searchParams.get('status') || 'ALL';
+      const severity = reqUrl.searchParams.get('severity') || 'ALL';
+      const items = store.filterIncidents({ status, severity });
+      sendJson(res, 200, { ok: true, count: items.length, incidents: items });
+      return;
+    }
+
+    if (pathname === '/api/incidents' && req.method === 'POST') {
+      let rawBody;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: 'payload_too_large' });
+          return;
+        }
+        throw err;
+      }
+      let body;
+      try {
+        body = rawBody.trim() ? JSON.parse(rawBody) : {};
+      } catch {
+        sendJson(res, 400, { error: 'invalid_json' });
+        return;
+      }
+      const summary = String(body.summary || body.message || '').trim();
+      if (!summary) {
+        sendJson(res, 400, { error: 'summary_required' });
+        return;
+      }
+      const serviceKey = body.serviceKey || detectServiceFromText(summary) || 'general';
+      const severity = ['SEV-1', 'SEV-2', 'SEV-3'].includes(String(body.severity || '').toUpperCase())
+        ? String(body.severity).toUpperCase()
+        : detectSeverityFromText(summary);
+      const ticket = store.createTicket({
+        serviceKey,
+        severity,
+        summary,
+        callSid: String(body.callSid || 'WEBHOOK-ALERT'),
+      });
+      store.recordToolCall({
+        sessionId: 'webhook-ingest',
+        callSid: ticket.callSid,
+        tool: 'ingest_alert_webhook',
+        args: { serviceKey, severity },
+        result: { id: ticket.id, status: ticket.status },
+      });
+      sendJson(res, 201, { ok: true, incident: ticket });
+      return;
+    }
+
+    if (pathname === '/api/calls/outbound' && req.method === 'POST') {
+      let rawBody;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: 'payload_too_large' });
+          return;
+        }
+        throw err;
+      }
+      let body;
+      try {
+        body = rawBody.trim() ? JSON.parse(rawBody) : {};
+      } catch {
+        sendJson(res, 400, { error: 'invalid_json' });
+        return;
+      }
+      const toNumber = String(body.to || '').trim();
+      if (!/^\+[1-9]\d{6,14}$/.test(toNumber)) {
+        sendJson(res, 400, { error: 'valid_e164_to_required' });
+        return;
+      }
+      const langProfile = resolveLanguageProfile(body.lang || 'en-US');
+      const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
+      const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}`;
+      if (!twilioAccountSid || !authToken || !twilioFromNumber) {
+        store.recordToolCall({
+          sessionId: 'outbound-dispatch',
+          callSid: 'DRY-RUN',
+          tool: 'dispatch_outbound_call',
+          args: { to: toNumber, lang: langProfile.language, dryRun: true },
+          result: { twimlUrl },
+        });
+        sendJson(res, 200, {
+          ok: true,
+          dryRun: true,
+          to: toNumber,
+          twimlUrl,
+          note: 'Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER to place live calls.',
+        });
+        return;
+      }
+      const form = new URLSearchParams({
+        To: toNumber,
+        From: twilioFromNumber,
+        Url: twimlUrl,
+      });
+      const auth = Buffer.from(`${twilioAccountSid}:${authToken}`, 'utf8').toString('base64');
+      const twilioRes = await fetchImpl(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioAccountSid)}/Calls.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      const twilioData = await twilioRes.json().catch(() => ({}));
+      sendJson(res, twilioRes.ok ? 201 : 502, {
+        ok: twilioRes.ok,
+        dryRun: false,
+        callSid: twilioData.sid || null,
+        status: twilioData.status || twilioRes.status,
+      });
+      return;
+    }
+
+    if (pathname === '/api/export/postmortem' && req.method === 'GET') {
+      const md = store.exportPostmortemMarkdown();
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="relayops-postmortem.md"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(md);
+      return;
+    }
+
+    const ackMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)\/acknowledge$/i);
+    if (ackMatch && req.method === 'POST') {
+      const updated = store.acknowledgeIncident(ackMatch[1], 'Acknowledged from RelayOps Studio');
+      if (!updated) {
+        sendJson(res, 404, { error: 'incident_not_found' });
+        return;
+      }
+      store.recordToolCall({
+        sessionId: 'studio-http',
+        callSid: updated.callSid,
+        tool: 'acknowledge_incident',
+        args: { id: updated.id },
+        result: { status: updated.status },
+      });
+      sendJson(res, 200, { ok: true, incident: updated });
+      return;
+    }
+
+    const resolveMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)\/resolve$/i);
+    if (resolveMatch && req.method === 'POST') {
+      const updated = store.resolveIncident(resolveMatch[1], 'Resolved from RelayOps Studio');
+      if (!updated) {
+        sendJson(res, 404, { error: 'incident_not_found' });
+        return;
+      }
+      store.recordToolCall({
+        sessionId: 'studio-http',
+        callSid: updated.callSid,
+        tool: 'resolve_incident',
+        args: { id: updated.id },
+        result: { status: updated.status },
+      });
+      sendJson(res, 200, { ok: true, incident: updated });
+      return;
+    }
+
+    if (pathname === '/twiml/voice' && (req.method === 'POST' || req.method === 'GET')) {
+      let rawBody = '';
+      let postParams = {};
+      if (req.method === 'POST') {
+        try {
+          rawBody = await readRequestBody(req);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: 'payload_too_large' });
+            return;
+          }
+          throw err;
+        }
+        const contentType = req.headers['content-type'] || '';
+        if (contentType.includes('application/x-www-form-urlencoded')) {
+          postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
+        } else if (contentType.includes('application/json') && rawBody.trim()) {
+          try {
+            postParams = JSON.parse(rawBody);
+          } catch {
+            sendJson(res, 400, { error: 'invalid_json' });
+            return;
+          }
+        }
+      }
+
+      if (authToken) {
+        const sig = req.headers['x-twilio-signature'];
+        const extUrl = resolveExternalRequestUrl(req);
+        if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
+          sendJson(res, 403, { error: 'invalid_twilio_signature' });
+          return;
+        }
+      }
+
+      const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
+      const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
+      const proto = req.headers['x-forwarded-proto'] === 'http' && !publicHost ? 'ws' : 'wss';
+      const wsUrl = `${proto}://${host}/ws/conversation-relay`;
+      const xml = buildConversationRelayTwiml({
+        websocketUrl: wsUrl,
+        welcomeGreeting: langProfile.greeting,
+        voice: langProfile.voice,
+        ttsProvider: langProfile.ttsProvider,
+        transcriptionProvider: langProfile.transcriptionProvider,
+        language: langProfile.language,
+        customParameters: {
+          callerFrom: postParams.From || 'simulator',
+          callSid: postParams.CallSid || 'CA-SIM',
+        },
+      });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(xml);
+      return;
+    }
+
+    if (pathname === '/api/twiml-preview' && req.method === 'GET') {
+      const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
+      const host = publicHost || req.headers.host || '127.0.0.1:8790';
+      const xml = buildConversationRelayTwiml({
+        websocketUrl: `wss://${host}/ws/conversation-relay`,
+        welcomeGreeting: langProfile.greeting,
+        voice: langProfile.voice,
+        ttsProvider: langProfile.ttsProvider,
+        transcriptionProvider: langProfile.transcriptionProvider,
+        language: langProfile.language,
+        customParameters: { environment: 'production-triage', dtmfMenu: '1=ack,2=page,9=escalate' },
+      });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(xml);
+      return;
+    }
+
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/app.js')) {
+      const fileName = pathname === '/' ? 'index.html' : pathname.slice(1);
+      const filePath = path.join(PUBLIC_DIR, fileName);
+      try {
+        const content = await fs.readFile(filePath);
+        const contentType = fileName.endsWith('.js')
+          ? 'application/javascript; charset=utf-8'
+          : 'text/html; charset=utf-8';
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': contentType,
+          'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:;",
+        });
+        res.end(content);
+        return;
+      } catch {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end('Not Found');
+        return;
+      }
+    }
+
+    res.writeHead(404, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'text/plain; charset=utf-8',
+    });
+    res.end('Not Found');
+  });
+
+  server.on('upgrade', (req, socket) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    if (reqUrl.pathname !== '/ws/conversation-relay') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (authToken) {
+      const sig = req.headers['x-twilio-signature'];
+      const extUrl = resolveExternalRequestUrl(req, { forceProtocol: 'wss' });
+      const extHttps = resolveExternalRequestUrl(req, { forceProtocol: 'https' });
+      const valid =
+        verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl }) ||
+        verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extHttps });
+      if (!valid) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    if (store.metrics.wsActive >= maxConcurrentWs) {
+      store.metrics.wsRejectedTotal++;
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const ws = acceptWebSocketUpgrade(req, socket);
+    if (!ws) return;
+
+    store.metrics.wsActive++;
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      store.metrics.wsActive = Math.max(0, store.metrics.wsActive - 1);
+      session.dispose();
+    };
+
+    const session = new ConversationRelaySession(ws, store, {
+      chunkDelayMs,
+      openAiKey,
+      openAiBaseUrl,
+      openAiModel,
+      fetchImpl,
+    });
+
+    ws.on('message', (text) => {
+      session.handleRawMessage(text).catch(() => {});
+    });
+    ws.on('close', cleanup);
+    socket.on('close', cleanup);
+  });
+
+  return { server, store };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const portIdx = process.argv.indexOf('--port');
+  const port = portIdx >= 0 ? Number(process.argv[portIdx + 1]) : Number(process.env.PORT || 8790);
+  const { server } = createRelayServer();
+  server.listen(port, '127.0.0.1', () => {
+    console.log(JSON.stringify({ listening: `http://127.0.0.1:${port}`, ws: `ws://127.0.0.1:${port}/ws/conversation-relay` }));
+  });
+}
