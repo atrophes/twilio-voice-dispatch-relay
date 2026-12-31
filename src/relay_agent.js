@@ -361,20 +361,24 @@ export class DispatchRelayStore {
   }
 
   createTicket({ serviceKey, severity, summary, callSid, source = 'voice' }) {
-    const svc = this.services[serviceKey] || {
-      name: serviceKey || 'general-platform',
-      status: 'investigating',
-      p99Ms: 320,
-      errorRatePct: 0.9,
-      oncall: 'General SRE Rotation',
-      runbook: 'RB-001: Capture service logs and verify recent deployment diff.',
-    };
+    const resolved = this.getServiceByKeyOrName(serviceKey);
+    const canonicalKey = resolved ? resolved.key : (serviceKey || 'general');
+    const svc = resolved
+      ? resolved.service
+      : {
+          name: canonicalKey || 'general-platform',
+          status: 'investigating',
+          p99Ms: 320,
+          errorRatePct: 0.9,
+          oncall: 'General SRE Rotation',
+          runbook: 'RB-001: Capture service logs and verify recent deployment diff.',
+        };
     const now = new Date().toISOString();
     const ticket = {
       id: `INC-${this.nextTicketNum++}`,
       createdAt: now,
       resolvedAt: null,
-      serviceKey: serviceKey || 'general',
+      serviceKey: canonicalKey,
       service: svc.name,
       severity,
       status: 'OPEN',
@@ -412,9 +416,10 @@ export class DispatchRelayStore {
   }
 
   acknowledgeIncident(ticketIdOrCallSid, ackNote = 'Acknowledged via RelayOps dispatch') {
-    let match = this.findIncident(ticketIdOrCallSid);
-    if (!match) {
-      match = this.incidents.find((t) => t.callSid === ticketIdOrCallSid && t.status === 'OPEN') ||
+    const rawKey = String(ticketIdOrCallSid || '').trim();
+    let match = this.findIncident(rawKey);
+    if (!match && !/^INC-\d+$/i.test(rawKey)) {
+      match = this.incidents.find((t) => t.callSid === rawKey && t.status === 'OPEN') ||
         this.incidents.find((t) => t.status === 'OPEN');
     }
     if (!match) return null;
@@ -439,9 +444,10 @@ export class DispatchRelayStore {
   }
 
   resolveIncident(ticketIdOrCallSid, resolutionNote = 'Resolved via RelayOps dispatch') {
-    let match = this.findIncident(ticketIdOrCallSid);
-    if (!match) {
-      match = this.incidents.find((t) => t.callSid === ticketIdOrCallSid && t.status !== 'RESOLVED') ||
+    const rawKey = String(ticketIdOrCallSid || '').trim();
+    let match = this.findIncident(rawKey);
+    if (!match && !/^INC-\d+$/i.test(rawKey)) {
+      match = this.incidents.find((t) => t.callSid === rawKey && t.status !== 'RESOLVED') ||
         this.incidents.find((t) => t.status !== 'RESOLVED');
     }
     if (!match) return null;
@@ -537,7 +543,7 @@ export class DispatchRelayStore {
       '',
       `- **Generated At:** ${now}`,
       `- **Sessions:** ${this.metrics.sessionsTotal} | **Voice Prompts:** ${this.metrics.promptsTotal} | **Barge-Ins:** ${this.metrics.interruptsTotal}`,
-      `- **Tickets Created:** ${this.metrics.ticketsCreated} | **Resolved:** ${this.metrics.ticketsResolved} | **Escalations:** ${this.metrics.escalationsTotal} | **Call Status Events:** ${this.metrics.callStatusEventsTotal}`,
+      `- **Tickets Created:** ${this.metrics.ticketsCreated} | **Resolved:** ${this.metrics.ticketsResolved} | **Runbooks:** ${this.metrics.runbooksExecutedTotal} | **Escalations:** ${this.metrics.escalationsTotal} | **Call Status Events:** ${this.metrics.callStatusEventsTotal}`,
       '',
       '## Incident Ledger',
     ];
@@ -765,8 +771,6 @@ function executeToolCall(name, args, session) {
     return res;
   }
   if (name === 'trigger_handoff') {
-    session.store.metrics.escalationsTotal++;
-    session.ended = true;
     const openTickets = session.store.incidents
       .filter((i) => i.callSid === session.callSid && i.status !== 'RESOLVED')
       .map((i) => i.id);
@@ -1066,6 +1070,7 @@ export class ConversationRelaySession {
       res();
     }
     this.interruptedCount++;
+    this.pendingEndHandoff = null;
     this.lastInterruptedUtterance = String(msg.utteranceUntilInterrupt || '').trim();
     this.store.metrics.interruptsTotal++;
     this.#pushTranscript({
@@ -1214,6 +1219,8 @@ export class ConversationRelaySession {
       if (this.pendingEndHandoff && turnGen === this.activeStreamGen && !this.ws.closed) {
         const handoff = this.pendingEndHandoff;
         this.pendingEndHandoff = null;
+        this.store.metrics.escalationsTotal++;
+        this.ended = true;
         this.ws.sendJson({ type: 'end', handoffData: JSON.stringify(handoff) });
       }
       return;

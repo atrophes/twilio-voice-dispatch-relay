@@ -576,7 +576,7 @@ test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcur
       assert.equal(r.headers.get('x-frame-options'), 'DENY');
     }
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.6.0');
+    assert.equal(health.version, '0.7.0');
 
     // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
     const postInit = {
@@ -952,6 +952,161 @@ test('22. Full multilingual parity (es-ES, fr-FR, ja-JP) across DTMF health, bac
     assert.match(frBye, /Fermeture de la session RelayOps/);
   } finally {
     ws.close();
+    server.close();
+  }
+});
+
+test('23. Missing INC-xxx never mutates open tickets, invalid dispatchTo leaves zero orphan tickets, X-Forwarded-Host cannot spoof TwiML, and outbound network errors return 502', async () => {
+  const { server, store, baseHttp } = await startTestServer({
+    chunkDelayMs: 1,
+    trustProxy: false,
+    twilioAccountSid: 'AC123',
+    twilioAuthToken: 'tok123',
+    twilioFromNumber: '+15550000000',
+    fetchImpl: async () => {
+      throw new Error('ECONNREFUSED');
+    },
+  });
+  try {
+    const t1 = store.createTicket({ serviceKey: 'payments-api', severity: 'SEV-1', summary: 'Canonical check' });
+    assert.equal(t1.serviceKey, 'payments');
+    assert.equal(t1.service, 'payments-api');
+
+    // Non-existent INC-9999 must not mutate open INC-101
+    assert.equal(store.acknowledgeIncident('INC-9999'), null);
+    assert.equal(store.resolveIncident('INC-9999'), null);
+    const missAck = await fetch(`${baseHttp}/api/incidents/INC-9999/acknowledge`, { method: 'POST' });
+    assert.equal(missAck.status, 404);
+    assert.equal(store.incidents[0].status, 'OPEN');
+
+    // Invalid dispatchTo must fail 400 BEFORE creating an orphan ticket
+    const badDispatch = await fetch(`${baseHttp}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serviceKey: 'auth', summary: 'Bad phone', dispatchTo: 'not-a-phone' }),
+    });
+    assert.equal(badDispatch.status, 400);
+    assert.equal(store.incidents.length, 1);
+
+    // JSON array body rejected cleanly with 400
+    const arrayBody = await fetch(`${baseHttp}/api/calls/outbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(['+15550109999']),
+    });
+    assert.equal(arrayBody.status, 400);
+
+    // Spoofed X-Forwarded-Host ignored when trustProxy=false
+    const twimlRes = await fetch(`${baseHttp}/twiml/voice`, {
+      method: 'GET',
+      headers: {
+        'X-Forwarded-Host': 'evil.attacker.invalid',
+        'X-Twilio-Signature': computeTwilioSignature('tok123', `https://${new URL(baseHttp).host}/twiml/voice`, {}),
+      },
+    });
+    assert.equal(twimlRes.status, 200);
+    const xml = await twimlRes.text();
+    assert.doesNotMatch(xml, /evil\.attacker\.invalid/);
+
+    // Network failure on live Twilio outbound returns 502 instead of crashing
+    const outErr = await fetch(`${baseHttp}/api/calls/outbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '+15550109999' }),
+    });
+    assert.equal(outErr.status, 502);
+    const outJson = await outErr.json();
+    assert.equal(outJson.error, 'twilio_api_unreachable');
+
+    const svcRes = await fetch(`${baseHttp}/api/services`);
+    assert.equal(svcRes.status, 200);
+    const svcJson = await svcRes.json();
+    assert.equal(svcJson.services.length, 4);
+    const health = await (await fetch(`${baseHttp}/healthz`)).json();
+    assert.equal(health.version, '0.7.0');
+  } finally {
+    server.close();
+  }
+});
+
+test('24. RFC 6455 invalid wire close code returns 1002 and barge-in after trigger_handoff keeps session alive', async () => {
+  let llmRound = 0;
+  const { server, store, baseWs } = await startTestServer({
+    chunkDelayMs: 60,
+    openAiKey: 'test-key',
+    fetchImpl: async () => {
+      llmRound++;
+      if (llmRound === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'tc_h1', type: 'function', function: { name: 'trigger_handoff', arguments: '{"reason":"caller_request"}' } }],
+              },
+            }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: 'Transferring you to the primary incident commander right now across multiple spoken chunks.',
+            },
+          }],
+        }),
+      };
+    },
+  });
+  const { port } = new URL(baseWs);
+  try {
+    // Wire close frame with reserved code 1005 must close with 1002
+    const closePayload = Buffer.from([0x88, 0x82, 0x00, 0x00, 0x00, 0x00, 0x03, 0xed]);
+    const closeCode = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          sock.write(closePayload);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for close 1002')), 1500);
+    });
+    assert.equal(closeCode, 1002);
+
+    // Barge-in during handoff speech keeps session alive without premature end frame
+    const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-HO', callSid: 'CA-HO' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Escalate me now', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text'));
+    ws.send(JSON.stringify({ type: 'interrupt', utteranceUntilInterrupt: 'Transferring', durationUntilInterruptMs: 120 }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(store.sessions.get('VX-HO').ended, false);
+    assert.equal(messages.some((m) => m.type === 'end'), false);
+    ws.close();
+  } finally {
     server.close();
   }
 });

@@ -77,7 +77,7 @@ export class MinimalWsSocket {
     this.fragmentBytes = 0;
     this.fragmentOpcode = null;
     if (!this.socket.destroyed) {
-      const reasonBuf = Buffer.from(reason, 'utf8');
+      const reasonBuf = Buffer.from(String(reason || ''), 'utf8').subarray(0, 123);
       const payload = Buffer.alloc(2 + reasonBuf.length);
       payload.writeUInt16BE(code, 0);
       reasonBuf.copy(payload, 2);
@@ -189,12 +189,19 @@ export class MinimalWsSocket {
       }
 
       if (opcode === 0x8) {
-        // Close frame (RFC 6455 §5.5.1: body must be 0 or >= 2 bytes)
+        // Close frame (RFC 6455 §5.5.1 / §7.4.1: body must be 0 or >= 2 bytes with valid code)
         if (rawPayload.length === 1) {
           this.close(1002, 'invalid close payload');
           return;
         }
         const code = rawPayload.length >= 2 ? rawPayload.readUInt16BE(0) : 1000;
+        if (
+          rawPayload.length >= 2 &&
+          (code < 1000 || code === 1004 || code === 1005 || code === 1006 || code === 1015 || code >= 5000)
+        ) {
+          this.close(1002, 'invalid close code');
+          return;
+        }
         const reason = rawPayload.length > 2 ? rawPayload.subarray(2).toString('utf8') : '';
         this.close(code, reason);
         return;

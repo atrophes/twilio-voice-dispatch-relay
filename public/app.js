@@ -18,6 +18,7 @@ const outboundResultEl = document.getElementById('outboundResult');
 let ws = null;
 let streamLineEl = null;
 let currentStatusFilter = 'ALL';
+let expandedIncidentId = null;
 
 function appendTurn(role, text) {
   const div = document.createElement('div');
@@ -78,6 +79,14 @@ async function refreshState() {
         if (inc.status !== 'RESOLVED') {
           const actions = document.createElement('div');
           actions.className = 'ticket-actions';
+          const tlBtn = document.createElement('button');
+          tlBtn.type = 'button';
+          tlBtn.textContent = expandedIncidentId === inc.id ? 'Hide Timeline' : 'Timeline';
+          tlBtn.addEventListener('click', () => {
+            expandedIncidentId = expandedIncidentId === inc.id ? null : inc.id;
+            refreshState();
+          });
+          actions.appendChild(tlBtn);
           const runBtn = document.createElement('button');
           runBtn.type = 'button';
           runBtn.textContent = 'Runbook';
@@ -105,6 +114,30 @@ async function refreshState() {
           });
           actions.appendChild(btn);
           card.appendChild(actions);
+        } else {
+          const actions = document.createElement('div');
+          actions.className = 'ticket-actions';
+          const tlBtn = document.createElement('button');
+          tlBtn.type = 'button';
+          tlBtn.textContent = expandedIncidentId === inc.id ? 'Hide Timeline' : 'Timeline';
+          tlBtn.addEventListener('click', () => {
+            expandedIncidentId = expandedIncidentId === inc.id ? null : inc.id;
+            refreshState();
+          });
+          actions.appendChild(tlBtn);
+          card.appendChild(actions);
+        }
+        if (expandedIncidentId === inc.id && Array.isArray(inc.timeline)) {
+          const tlBox = document.createElement('div');
+          tlBox.className = 'trace-list';
+          tlBox.style.width = '100%';
+          for (const step of inc.timeline) {
+            const row = document.createElement('div');
+            row.className = 'trace-row';
+            row.textContent = `${step.at} [${step.event}] ${step.detail}`;
+            tlBox.appendChild(row);
+          }
+          card.appendChild(tlBox);
         }
         ticketsList.appendChild(card);
       }
@@ -217,7 +250,7 @@ function sendPrompt(text) {
     JSON.stringify({
       type: 'prompt',
       voicePrompt: text,
-      lang: 'en-US',
+      lang: langSelect.value || 'en-US',
       last: true,
     })
   );

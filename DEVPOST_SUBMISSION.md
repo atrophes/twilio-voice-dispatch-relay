@@ -2,7 +2,7 @@
 
 - **Target Event:** *Twilio Voice AI Hackathon* (`https://twilio.devpost.com/`)
 - **Target Track:** Track 1: The Voice AI Agent
-- **Project Name:** `RelayOps v0.6.0` (`twilio-voice-dispatch-relay`)
+- **Project Name:** `RelayOps v0.7.0` (`twilio-voice-dispatch-relay`)
 - **Tagline:** Zero-dependency Twilio ConversationRelay voice AI incident triage agent with HMAC/bodySHA256 verification, OpenAI-compatible tool calling + automated SRE runbook remediation, instant LLM barge-in cancellation, DoS-hardened 1 MiB RFC 6455 WebSocket server, webhook auto-dispatch, and Markdown post-mortem export.
 
 ## Copy-Paste Project Story
@@ -17,7 +17,7 @@ When production alerts wake an on-call engineer at 3 AM, typing Slack commands o
 4. **Built-In Browser Phone Studio (`http://127.0.0.1:8790`):** Lets anyone test live WebSocket `setup`, `prompt`, `interrupt`, `dtmf` (`0/1/2/9`), `interruptSensitivity`, outbound dispatch dry-run, webhook alert simulation, active sessions, status filters, language switching, and ticket lifecycle locally alongside a real Twilio phone number.
 
 ### How We Built It
-Zero-dependency **Node.js 22+ ESM** featuring a pure-stdlib RFC 6455 WebSocket server (`node:crypto`, immediate single-frame & fragmented `1 MiB` DoS guard, RFC 6455 control/reserved-opcode/unmasked/RSV frame validation), Twilio HMAC-SHA1/`bodySHA256` verifier, serialized OpenAI-compatible tool-calling (`execute_runbook`, `open_incident`, etc.) & interruptible streaming session manager (`AbortController` preemption on barge-in + full `en-US`/`es-ES`/`fr-FR`/`ja-JP` offline parity), `X-Content-Type-Options: nosniff` + `trustProxy`-gated sliding-window `429` rate limiter + `maxConcurrentWs` `503` guard, webhook `dispatchTo` auto-outbound dispatch, Prometheus metrics, and interactive browser console. Verified locally with `node --test` (`22/22` passing), a 12-concurrent-call / 300-turn WebSocket benchmark, and headless Chrome Playwright E2E checks (`0` console/page/external errors, `0` horizontal overflow on desktop & mobile).
+Zero-dependency **Node.js 22+ ESM** featuring a pure-stdlib RFC 6455 WebSocket server (`node:crypto`, immediate single-frame & fragmented `1 MiB` DoS guard, RFC 6455 control/reserved-opcode/invalid-close-code/unmasked/RSV frame validation), Twilio HMAC-SHA1/`bodySHA256` verifier, serialized OpenAI-compatible tool-calling (`execute_runbook`, `open_incident`, etc.) & interruptible session manager (`AbortController` preemption on barge-in + deferred `ended` until handoff speech completes + full `en-US`/`es-ES`/`fr-FR`/`ja-JP` offline parity), `X-Content-Type-Options: nosniff` + `trustProxy`-gated `X-Forwarded-Host` & `429` rate-limit anti-spoofing + `maxConcurrentWs` `503` guard, webhook `dispatchTo` auto-outbound dispatch, Prometheus metrics, and interactive browser console with expandable incident timelines. Verified locally with `node --test` (`24/24` passing), a 12-concurrent-call / 300-turn WebSocket benchmark, and headless Chrome Playwright E2E checks (`0` console/page/external errors, `0` horizontal overflow on desktop & mobile).
 
 ## Setup & <3-Minute Demo Checklist for Final Submission
 1. Publish this directory as a public MIT-licensed GitHub repo.

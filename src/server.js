@@ -109,7 +109,11 @@ async function readOptionalJsonBody(req, res) {
   if (!rawBody.trim()) return {};
   try {
     const parsed = JSON.parse(rawBody);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      sendJson(res, 400, { error: 'json_object_required' });
+      return null;
+    }
+    return parsed;
   } catch {
     sendJson(res, 400, { error: 'invalid_json' });
     return null;
@@ -119,6 +123,11 @@ async function readOptionalJsonBody(req, res) {
 function cleanNote(value, fallback) {
   const cleaned = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
   return cleaned ? cleaned.slice(0, 280) : fallback;
+}
+
+function sanitizeHostHeader(raw) {
+  const host = String(raw || '').split(',')[0].trim();
+  return /^[a-zA-Z0-9._:-]+$/.test(host) ? host : '';
 }
 
 function parseSafeUrl(req) {
@@ -163,7 +172,8 @@ export function createRelayServer(options = {}) {
   async function dispatchOutboundCall({ req, toNumber, lang = 'en-US', interruptSensitivity = 'medium' }) {
     const langProfile = resolveLanguageProfile(lang);
     const sensitivity = resolveInterruptSensitivity(interruptSensitivity);
-    const host = publicHost || (trustProxy && req.headers['x-forwarded-host']) || req.headers.host || '127.0.0.1:8790';
+    const forwardedHost = trustProxy ? sanitizeHostHeader(req.headers['x-forwarded-host']) : '';
+    const host = sanitizeHostHeader(publicHost) || forwardedHost || sanitizeHostHeader(req.headers.host) || '127.0.0.1:8790';
     const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}&sensitivity=${encodeURIComponent(sensitivity)}`;
     const statusCallbackUrl = `https://${host}/twiml/status`;
     if (!twilioAccountSid || !authToken || !twilioFromNumber) {
@@ -194,28 +204,39 @@ export function createRelayServer(options = {}) {
       StatusCallbackMethod: 'POST',
     });
     const auth = Buffer.from(`${twilioAccountSid}:${authToken}`, 'utf8').toString('base64');
-    const twilioRes = await fetchImpl(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioAccountSid)}/Calls.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${auth}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
+    try {
+      const twilioRes = await fetchImpl(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioAccountSid)}/Calls.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      const twilioData = await twilioRes.json().catch(() => ({}));
+      return {
+        status: twilioRes.ok ? 201 : 502,
+        payload: {
+          ok: twilioRes.ok,
+          dryRun: false,
+          callSid: twilioData.sid || null,
+          status: twilioData.status || twilioRes.status,
         },
-        body: form.toString(),
-        signal: AbortSignal.timeout(5000),
-      }
-    );
-    const twilioData = await twilioRes.json().catch(() => ({}));
-    return {
-      status: twilioRes.ok ? 201 : 502,
-      payload: {
-        ok: twilioRes.ok,
-        dryRun: false,
-        callSid: twilioData.sid || null,
-        status: twilioData.status || twilioRes.status,
-      },
-    };
+      };
+    } catch {
+      return {
+        status: 502,
+        payload: {
+          ok: false,
+          dryRun: false,
+          error: 'twilio_api_unreachable',
+        },
+      };
+    }
   }
 
   const server = http.createServer(async (req, res) => {
@@ -256,7 +277,7 @@ export function createRelayServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         service: 'twilio-voice-dispatch-relay',
-        version: '0.6.0',
+        version: '0.7.0',
         signatureRequired: Boolean(authToken),
         llmEnabled: Boolean(openAiKey),
         wsActive: store.metrics.wsActive,
@@ -281,6 +302,11 @@ export function createRelayServer(options = {}) {
       return;
     }
 
+    if (pathname === '/api/services' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, services: Object.values(store.services) });
+      return;
+    }
+
     if (pathname === '/api/incidents' && req.method === 'GET') {
       const status = reqUrl.searchParams.get('status') || 'ALL';
       const severity = reqUrl.searchParams.get('severity') || 'ALL';
@@ -290,26 +316,16 @@ export function createRelayServer(options = {}) {
     }
 
     if (pathname === '/api/incidents' && req.method === 'POST') {
-      let rawBody;
-      try {
-        rawBody = await readRequestBody(req);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendJson(res, 413, { error: 'payload_too_large' });
-          return;
-        }
-        throw err;
-      }
-      let body;
-      try {
-        body = rawBody.trim() ? JSON.parse(rawBody) : {};
-      } catch {
-        sendJson(res, 400, { error: 'invalid_json' });
-        return;
-      }
+      const body = await readOptionalJsonBody(req, res);
+      if (body === null) return;
       const summary = String(body.summary || body.message || '').trim();
       if (!summary) {
         sendJson(res, 400, { error: 'summary_required' });
+        return;
+      }
+      const dispatchTo = String(body.dispatchTo || '').trim();
+      if (dispatchTo && !/^\+[1-9]\d{6,14}$/.test(dispatchTo)) {
+        sendJson(res, 400, { error: 'valid_e164_dispatchTo_required' });
         return;
       }
       const serviceKey = body.serviceKey || detectServiceFromText(summary) || 'general';
@@ -327,16 +343,11 @@ export function createRelayServer(options = {}) {
         sessionId: 'webhook-ingest',
         callSid: ticket.callSid,
         tool: 'ingest_alert_webhook',
-        args: { serviceKey, severity },
+        args: { serviceKey: ticket.serviceKey, severity },
         result: { id: ticket.id, status: ticket.status },
       });
       let outboundDispatch = null;
-      const dispatchTo = String(body.dispatchTo || '').trim();
       if (dispatchTo) {
-        if (!/^\+[1-9]\d{6,14}$/.test(dispatchTo)) {
-          sendJson(res, 400, { error: 'valid_e164_dispatchTo_required' });
-          return;
-        }
         const dispatched = await dispatchOutboundCall({
           req,
           toNumber: dispatchTo,
@@ -355,23 +366,8 @@ export function createRelayServer(options = {}) {
     }
 
     if (pathname === '/api/calls/outbound' && req.method === 'POST') {
-      let rawBody;
-      try {
-        rawBody = await readRequestBody(req);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendJson(res, 413, { error: 'payload_too_large' });
-          return;
-        }
-        throw err;
-      }
-      let body;
-      try {
-        body = rawBody.trim() ? JSON.parse(rawBody) : {};
-      } catch {
-        sendJson(res, 400, { error: 'invalid_json' });
-        return;
-      }
+      const body = await readOptionalJsonBody(req, res);
+      if (body === null) return;
       const toNumber = String(body.to || '').trim();
       if (!/^\+[1-9]\d{6,14}$/.test(toNumber)) {
         sendJson(res, 400, { error: 'valid_e164_to_required' });
@@ -496,7 +492,7 @@ export function createRelayServer(options = {}) {
       }
       if (authToken) {
         const sig = req.headers['x-twilio-signature'];
-        const extUrl = resolveExternalRequestUrl(req);
+        const extUrl = resolveExternalRequestUrl(req, { trustProxy });
         if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
           sendJson(res, 403, { error: 'invalid_twilio_signature' });
           return;
@@ -549,7 +545,7 @@ export function createRelayServer(options = {}) {
 
       if (authToken) {
         const sig = req.headers['x-twilio-signature'];
-        const extUrl = resolveExternalRequestUrl(req);
+        const extUrl = resolveExternalRequestUrl(req, { trustProxy });
         if (!verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl, postParams, rawBody })) {
           sendJson(res, 403, { error: 'invalid_twilio_signature' });
           return;
@@ -558,8 +554,10 @@ export function createRelayServer(options = {}) {
 
       const langProfile = resolveLanguageProfile(reqUrl.searchParams.get('lang') || 'en-US');
       const sensitivity = resolveInterruptSensitivity(reqUrl.searchParams.get('sensitivity') || 'medium');
-      const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
-      const proto = req.headers['x-forwarded-proto'] === 'http' && !publicHost ? 'ws' : 'wss';
+      const forwardedHost = trustProxy ? sanitizeHostHeader(req.headers['x-forwarded-host']) : '';
+      const host = sanitizeHostHeader(publicHost) || forwardedHost || sanitizeHostHeader(req.headers.host) || '127.0.0.1:8790';
+      const fwdProto = trustProxy ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
+      const proto = fwdProto === 'http' && !publicHost ? 'ws' : 'wss';
       const httpProto = proto === 'ws' ? 'http' : 'https';
       const wsUrl = `${proto}://${host}/ws/conversation-relay`;
       const xml = buildConversationRelayTwiml({
@@ -650,8 +648,8 @@ export function createRelayServer(options = {}) {
 
     if (authToken) {
       const sig = req.headers['x-twilio-signature'];
-      const extUrl = resolveExternalRequestUrl(req, { forceProtocol: 'wss' });
-      const extHttps = resolveExternalRequestUrl(req, { forceProtocol: 'https' });
+      const extUrl = resolveExternalRequestUrl(req, { forceProtocol: 'wss', trustProxy });
+      const extHttps = resolveExternalRequestUrl(req, { forceProtocol: 'https', trustProxy });
       const valid =
         verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extUrl }) ||
         verifyTwilioSignature({ authToken, signatureHeader: sig, fullUrl: extHttps });

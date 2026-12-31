@@ -181,11 +181,17 @@ export function verifyTwilioSignature({
 /**
  * Reconstructs the external request URL (respecting reverse-proxy headers) for signature checks.
  */
-export function resolveExternalRequestUrl(req, { forceProtocol = null } = {}) {
+export function resolveExternalRequestUrl(req, { forceProtocol = null, trustProxy = false } = {}) {
   const protoHeader = req.headers['x-forwarded-proto'];
-  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
-  const proto =
-    forceProtocol ||
-    (typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim() : 'https');
+  const rawProto = typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim().toLowerCase() : '';
+  const safeProto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const rawForwardedHost = trustProxy && typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const safeForwardedHost = /^[a-zA-Z0-9._:-]+$/.test(rawForwardedHost) ? rawForwardedHost : '';
+  const rawHost = String(req.headers.host || '127.0.0.1').trim();
+  const safeHost = /^[a-zA-Z0-9._:-]+$/.test(rawHost) ? rawHost : '127.0.0.1';
+  const hostHeader = safeForwardedHost || safeHost;
+  const proto = forceProtocol || safeProto;
   return `${proto}://${hostHeader}${req.url || '/'}`;
 }
