@@ -475,7 +475,7 @@ test('12. Barge-in preserves utteranceUntilInterrupt context and setup seeds cus
     ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Check database primary', last: true }));
     await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
     const reply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
-    assert.match(reply, /Got it, pivoting now\./);
+    assert.match(reply, /Ryokai shimashita, kirikaemasu\./);
     assert.equal(store.sessions.get('VX-CTX').lastInterruptedUtterance, '');
     assert.equal(encodeWsFrame(0x1, Buffer.from('ok')).length, 4);
   } finally {
@@ -576,7 +576,7 @@ test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcur
       assert.equal(r.headers.get('x-frame-options'), 'DENY');
     }
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.5.0');
+    assert.equal(health.version, '0.6.0');
 
     // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
     const postInit = {
@@ -796,6 +796,160 @@ test('19. Multilingual offline triage, prompt msg.lang tracking, DTMF 0 repeat, 
     await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
     const repeatReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
     assert.match(repeatReply, /Ticket SEV-1 INC-101 registrado/);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('20. RFC 6455 reserved opcodes & 1-byte close fail with 1002, malformed Host returns 400, and X-Forwarded-For does not bypass rate limit', async () => {
+  const { server, baseHttp, baseWs } = await startTestServer({
+    chunkDelayMs: 1,
+    rateLimitWindowMs: 10_000,
+    rateLimitMaxRequests: 2,
+    trustProxy: false,
+  });
+  const { port } = new URL(baseWs);
+  async function sendRawFrameAndAwaitClose(frameBytes) {
+    return new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          sock.write(frameBytes);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for WS 1002 close')), 1500);
+    });
+  }
+  try {
+    // Reserved opcode 0x3 must fail with 1002.
+    assert.equal(await sendRawFrameAndAwaitClose(Buffer.from([0x83, 0x80, 0x00, 0x00, 0x00, 0x00])), 1002);
+    // 1-byte close frame payload violates RFC 6455 §5.5.1 -> 1002.
+    assert.equal(await sendRawFrameAndAwaitClose(Buffer.from([0x88, 0x81, 0x01, 0x02, 0x03, 0x04, 0x00])), 1002);
+
+    // Malformed Host header returns 400 cleanly without throwing.
+    const badHostRes = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = '';
+      sock.on('connect', () => {
+        sock.write('GET /healthz HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n');
+      });
+      sock.on('data', (c) => { raw += c.toString('utf8'); });
+      sock.on('end', () => resolve(raw));
+      sock.on('error', reject);
+    });
+    assert.match(badHostRes, /^HTTP\/1\.1 400 /);
+
+    // Spoofing X-Forwarded-For must not bypass rate limiter when trustProxy=false.
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${baseHttp}/twiml/voice`, {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': `198.51.100.${i + 1}` },
+      });
+      assert.equal(r.status, 200);
+    }
+    const blocked = await fetch(`${baseHttp}/twiml/voice`, {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '198.51.100.99' },
+    });
+    assert.equal(blocked.status, 429);
+  } finally {
+    server.close();
+  }
+});
+
+test('21. Incident webhook dispatchTo, GET /api/incidents/:id detail, execute_runbook remediation, and bounded sessions work', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    const createRes = await fetch(`${baseHttp}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceKey: 'payments',
+        severity: 'SEV-1',
+        summary: 'Stripe webhook lag',
+        dispatchTo: '+15550109999',
+        lang: 'fr-FR',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.incident.source, 'webhook');
+    assert.equal(created.outboundDispatch.dryRun, true);
+    assert.match(created.outboundDispatch.twimlUrl, /lang=fr-FR/);
+
+    const runRes = await fetch(`${baseHttp}/api/incidents/${created.incident.id}/runbook`, { method: 'POST' });
+    assert.equal(runRes.status, 200);
+    const runJson = await runRes.json();
+    assert.equal(runJson.remediation.status, 'healthy');
+    assert.equal(runJson.incident.status, 'ACKNOWLEDGED');
+
+    const detailRes = await fetch(`${baseHttp}/api/incidents/${created.incident.id}`);
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.incident.timeline.length, 3);
+
+    // Voice runbook trigger on database service
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-RB-1', callSid: 'CA-RB-1' }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Run runbook on database', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const reply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(reply, /Executed remediation for orders-postgres-primary/);
+
+    // Verify sessions map stays bounded at <= 100
+    for (let i = 0; i < 115; i++) {
+      store.registerSession({ sessionId: `S-BOUND-${i}`, ended: true });
+    }
+    assert.ok(store.sessions.size <= 100);
+
+    const metricsTxt = await (await fetch(`${baseHttp}/metrics`)).text();
+    assert.match(metricsTxt, /relayops_runbooks_executed_total 2/);
+  } finally {
+    ws.close();
+    server.close();
+  }
+});
+
+test('22. Full multilingual parity (es-ES, fr-FR, ja-JP) across DTMF health, backup page, and goodbye handoff', async () => {
+  const { server, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-FR', callSid: 'CA-FR', customParameters: { lang: 'fr-FR' } }));
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '1' }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const frHealth = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(frHealth, /Sante actuelle du cluster/);
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '2' }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const frBackup = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(frBackup, /Ingenieur de secours alerte/);
+
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'au revoir', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'end'));
+    const frBye = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(frBye, /Fermeture de la session RelayOps/);
   } finally {
     ws.close();
     server.close();

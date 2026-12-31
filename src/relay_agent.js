@@ -6,6 +6,7 @@
 
 const MAX_PROMPT_BUFFER_CHARS = 16 * 1024;
 const MAX_TRANSCRIPT_TURNS = 200;
+const MAX_STORED_SESSIONS = 100;
 const ALLOWED_LANGUAGES = new Set(['en-US', 'es-ES', 'fr-FR', 'ja-JP']);
 
 const LOCALIZED_TEMPLATES = {
@@ -21,6 +22,21 @@ const LOCALIZED_TEMPLATES = {
     dtmfHelp: () =>
       'RelayOps menu: press 1 for cluster health or acknowledgment, 2 to page backup, 9 to escalate, or 0 to repeat.',
     dtmfEscalate: () => 'Escalating call to the primary incident commander now. Goodbye.',
+    clusterHealth: ({ summary }) =>
+      `Current cluster health: ${summary}. Describe any alert to open a ticket.`,
+    dtmfBackupPaged: ({ id, oncall }) =>
+      `Backup engineer paged and ticket ${id} logged for ${oncall}. Press 9 to warm transfer now.`,
+    goodbye: () => 'Closing the RelayOps triage session. Stay safe on call.',
+    escalated: ({ severity, id, service, oncall }) =>
+      `Created ${severity} ticket ${id} for ${service} and transferring to ${oncall}.`,
+    serviceHealth: ({ service, status, p99Ms, errorRatePct, runbook }) =>
+      `${service} is ${status} with p99 latency ${p99Ms} milliseconds and ${errorRatePct} percent errors. ${runbook}`,
+    degradedOverview: ({ degraded }) =>
+      `Active alerts on ${degraded}. Name a service like payments or database to open a ticket.`,
+    generalCaptured: ({ severity, id }) =>
+      `Captured ${severity} incident ${id}. Specify payments, database, auth, or inference for targeted telemetry and runbooks.`,
+    runbookExecuted: ({ service, status, p99Ms, action }) =>
+      `Executed remediation for ${service}: ${action}. Status is now ${status} at ${p99Ms} milliseconds p99.`,
   },
   'es-ES': {
     ackPrefix: 'Entendido, cambiando ahora. ',
@@ -34,6 +50,21 @@ const LOCALIZED_TEMPLATES = {
     dtmfHelp: () =>
       'Menu RelayOps: pulsa 1 para salud o confirmar, 2 para alertar respaldo, 9 para escalar o 0 para repetir.',
     dtmfEscalate: () => 'Escalando la llamada al comandante de incidentes principal ahora. Adios.',
+    clusterHealth: ({ summary }) =>
+      `Salud actual del cluster: ${summary}. Describe cualquier alerta para abrir un ticket.`,
+    dtmfBackupPaged: ({ id, oncall }) =>
+      `Ingeniero de respaldo alertado y ticket ${id} registrado para ${oncall}. Pulsa 9 para transferir.`,
+    goodbye: () => 'Cerrando la sesion de triaje RelayOps. Buena guardia.',
+    escalated: ({ severity, id, service, oncall }) =>
+      `Ticket ${severity} ${id} creado para ${service} y transfiriendo a ${oncall}.`,
+    serviceHealth: ({ service, status, p99Ms, errorRatePct, runbook }) =>
+      `${service} esta ${status} con latencia p99 de ${p99Ms} milisegundos y ${errorRatePct} por ciento de errores. ${runbook}`,
+    degradedOverview: ({ degraded }) =>
+      `Alertas activas en ${degraded}. Nombra un servicio como payments o database para abrir un ticket.`,
+    generalCaptured: ({ severity, id }) =>
+      `Incidente ${severity} ${id} registrado. Especifica payments, database, auth o inference para telemetria detallada.`,
+    runbookExecuted: ({ service, status, p99Ms, action }) =>
+      `Remediacion ejecutada para ${service}: ${action}. Estado actual ${status} con ${p99Ms} milisegundos p99.`,
   },
   'fr-FR': {
     ackPrefix: 'Compris, je change maintenant. ',
@@ -47,6 +78,21 @@ const LOCALIZED_TEMPLATES = {
     dtmfHelp: () =>
       'Menu RelayOps: appuyez sur 1 pour sante ou acquitter, 2 pour renfort, 9 pour escalader ou 0 pour repeter.',
     dtmfEscalate: () => 'Escalade de l appel vers le responsable d incident principal. Au revoir.',
+    clusterHealth: ({ summary }) =>
+      `Sante actuelle du cluster: ${summary}. Decrivez une alerte pour ouvrir un ticket.`,
+    dtmfBackupPaged: ({ id, oncall }) =>
+      `Ingenieur de secours alerte et ticket ${id} enregistre pour ${oncall}. Appuyez sur 9 pour transferer.`,
+    goodbye: () => 'Fermeture de la session RelayOps. Bonne astreinte.',
+    escalated: ({ severity, id, service, oncall }) =>
+      `Ticket ${severity} ${id} cree pour ${service}, transfert vers ${oncall}.`,
+    serviceHealth: ({ service, status, p99Ms, errorRatePct, runbook }) =>
+      `${service} est ${status} avec latence p99 de ${p99Ms} millisecondes et ${errorRatePct} pour cent d erreurs. ${runbook}`,
+    degradedOverview: ({ degraded }) =>
+      `Alertes actives sur ${degraded}. Nommez un service comme payments ou database pour ouvrir un ticket.`,
+    generalCaptured: ({ severity, id }) =>
+      `Incident ${severity} ${id} capture. Precisez payments, database, auth ou inference pour la telemetrie ciblee.`,
+    runbookExecuted: ({ service, status, p99Ms, action }) =>
+      `Remediation executee pour ${service}: ${action}. Etat desormais ${status} a ${p99Ms} millisecondes p99.`,
   },
   'ja-JP': {
     ackPrefix: 'Ryokai shimashita, kirikaemasu. ',
@@ -60,6 +106,21 @@ const LOCALIZED_TEMPLATES = {
     dtmfHelp: () =>
       'RelayOps menyu: 1 de kakunin, 2 de backup tsuchi, 9 de esukaresyon, 0 de kurikaeshi desu.',
     dtmfEscalate: () => 'Shuseki tantousha e esukaresyon shimasu. Shitsurei shimasu.',
+    clusterHealth: ({ summary }) =>
+      `Genzai no kurasuta jotai: ${summary}. Arato o ohanashi kudasai.`,
+    dtmfBackupPaged: ({ id, oncall }) =>
+      `${oncall} ni backup tsuchi shi, chiketto ${id} o sakusei shimashita. 9 de tenso shimasu.`,
+    goodbye: () => 'RelayOps sesshon o shuryo shimasu. Otsukaresama deshita.',
+    escalated: ({ severity, id, service, oncall }) =>
+      `${service} no ${severity} chiketto ${id} o sakusei shi, ${oncall} ni tenso shimasu.`,
+    serviceHealth: ({ service, status, p99Ms, errorRatePct, runbook }) =>
+      `${service} wa ${status}, p99 ${p99Ms} miri byo, era ritsu ${errorRatePct} pasento desu. ${runbook}`,
+    degradedOverview: ({ degraded }) =>
+      `Kenshutsu chu no arato: ${degraded}. Sabisu mei o shitei shite kudasai.`,
+    generalCaptured: ({ severity, id }) =>
+      `${severity} chiketto ${id} o kiroku shimashita. payments, database, auth, matawa inference o shitei shite kudasai.`,
+    runbookExecuted: ({ service, status, p99Ms, action }) =>
+      `${service} no fukkyu shochi o jikko shimashita: ${action}. Jotai wa ${status}, p99 ${p99Ms} miri byo desu.`,
   },
 };
 
@@ -161,6 +222,9 @@ export function splitSpeechChunks(text, wordsPerChunk = 8) {
 export class DispatchRelayStore {
   constructor() {
     this.sessions = new Map();
+    this.services = Object.fromEntries(
+      Object.entries(SERVICE_CATALOG).map(([k, v]) => [k, { ...v }])
+    );
     this.incidents = [];
     this.toolTrace = [];
     this.callEvents = [];
@@ -176,9 +240,92 @@ export class DispatchRelayStore {
       textChunksSent: 0,
       toolCallsTotal: 0,
       callStatusEventsTotal: 0,
+      runbooksExecutedTotal: 0,
       wsActive: 0,
       wsRejectedTotal: 0,
       rateLimitedTotal: 0,
+    };
+  }
+
+  registerSession(session) {
+    this.sessions.set(session.sessionId, session);
+    if (this.sessions.size > MAX_STORED_SESSIONS) {
+      for (const [sid, sess] of this.sessions.entries()) {
+        if (sid !== session.sessionId && sess.ended) {
+          this.sessions.delete(sid);
+          if (this.sessions.size <= MAX_STORED_SESSIONS) break;
+        }
+      }
+      while (this.sessions.size > MAX_STORED_SESSIONS) {
+        const oldestKey = this.sessions.keys().next().value;
+        if (!oldestKey || oldestKey === session.sessionId) break;
+        this.sessions.delete(oldestKey);
+      }
+    }
+  }
+
+  getServiceByKeyOrName(keyOrName) {
+    if (!keyOrName) return null;
+    if (this.services[keyOrName]) return { key: keyOrName, service: this.services[keyOrName] };
+    const norm = String(keyOrName).trim().toLowerCase();
+    for (const [k, svc] of Object.entries(this.services)) {
+      if (k === norm || svc.name.toLowerCase() === norm) {
+        return { key: k, service: svc };
+      }
+    }
+    return null;
+  }
+
+  executeRunbook(serviceKeyOrTicketId, actor = 'relayops') {
+    let targetIncident = this.findIncident(serviceKeyOrTicketId);
+    let resolvedKey = targetIncident ? targetIncident.serviceKey : serviceKeyOrTicketId;
+    const found = this.getServiceByKeyOrName(resolvedKey);
+    const svcKey = found ? found.key : null;
+    const svc = found ? found.service : null;
+    const now = new Date().toISOString();
+    this.metrics.runbooksExecutedTotal++;
+
+    if (svc) {
+      svc.status = 'healthy';
+      svc.p99Ms = Math.min(svc.p99Ms, 110);
+      svc.errorRatePct = Number(Math.min(svc.errorRatePct, 0.08).toFixed(2));
+      svc.lastMitigatedAt = now;
+    }
+
+    const actionText = svc ? svc.runbook : 'Applied standard service restart & log capture';
+    if (targetIncident) {
+      if (targetIncident.status === 'OPEN') {
+        targetIncident.status = 'ACKNOWLEDGED';
+        targetIncident.acknowledgedAt = now;
+      }
+      targetIncident.lastRunbookAt = now;
+      targetIncident.timeline.push({
+        at: now,
+        event: 'RUNBOOK_EXECUTED',
+        detail: `${actor}: ${actionText}`,
+      });
+    }
+
+    return {
+      serviceKey: svcKey || 'general',
+      service: svc ? svc.name : targetIncident?.service || 'general-platform',
+      status: svc ? svc.status : 'mitigating',
+      p99Ms: svc ? svc.p99Ms : 120,
+      errorRatePct: svc ? svc.errorRatePct : 0.1,
+      action: actionText,
+      incidentId: targetIncident ? targetIncident.id : null,
+    };
+  }
+
+  getIncidentDetail(ticketId) {
+    const incident = this.findIncident(ticketId);
+    if (!incident) return null;
+    const callEvents = this.callEvents.filter((e) => e.callSid === incident.callSid);
+    const session = Array.from(this.sessions.values()).find((s) => s.callSid === incident.callSid);
+    return {
+      incident,
+      callEvents,
+      transcript: session ? session.transcript.slice(-20) : [],
     };
   }
 
@@ -213,8 +360,8 @@ export class DispatchRelayStore {
     return entry;
   }
 
-  createTicket({ serviceKey, severity, summary, callSid }) {
-    const svc = SERVICE_CATALOG[serviceKey] || {
+  createTicket({ serviceKey, severity, summary, callSid, source = 'voice' }) {
+    const svc = this.services[serviceKey] || {
       name: serviceKey || 'general-platform',
       status: 'investigating',
       p99Ms: 320,
@@ -222,17 +369,21 @@ export class DispatchRelayStore {
       oncall: 'General SRE Rotation',
       runbook: 'RB-001: Capture service logs and verify recent deployment diff.',
     };
+    const now = new Date().toISOString();
     const ticket = {
       id: `INC-${this.nextTicketNum++}`,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       resolvedAt: null,
+      serviceKey: serviceKey || 'general',
       service: svc.name,
       severity,
       status: 'OPEN',
+      source: String(source || 'voice').slice(0, 24),
       summary,
       callSid: callSid || 'sim-call',
       oncall: svc.oncall,
       runbook: svc.runbook,
+      timeline: [{ at: now, event: 'OPENED', detail: `[${source}] ${severity}: ${String(summary || '').slice(0, 140)}` }],
     };
     this.incidents.unshift(ticket);
     if (this.incidents.length > 50) this.incidents.pop();
@@ -251,8 +402,12 @@ export class DispatchRelayStore {
       this.incidents.find((t) => t.status === 'OPEN') ||
       this.incidents[0];
     if (!match) return null;
-    match.status = 'ACKNOWLEDGED';
-    match.acknowledgedAt = new Date().toISOString();
+    if (match.status === 'OPEN') {
+      const now = new Date().toISOString();
+      match.status = 'ACKNOWLEDGED';
+      match.acknowledgedAt = now;
+      match.timeline.push({ at: now, event: 'ACKNOWLEDGED', detail: 'Acknowledged via DTMF 1' });
+    }
     return match;
   }
 
@@ -264,9 +419,11 @@ export class DispatchRelayStore {
     }
     if (!match) return null;
     if (match.status === 'OPEN') {
+      const now = new Date().toISOString();
       match.status = 'ACKNOWLEDGED';
-      match.acknowledgedAt = new Date().toISOString();
+      match.acknowledgedAt = now;
       match.ackNote = ackNote;
+      match.timeline.push({ at: now, event: 'ACKNOWLEDGED', detail: ackNote });
     }
     return match;
   }
@@ -289,9 +446,11 @@ export class DispatchRelayStore {
     }
     if (!match) return null;
     if (match.status !== 'RESOLVED') {
+      const now = new Date().toISOString();
       match.status = 'RESOLVED';
-      match.resolvedAt = new Date().toISOString();
+      match.resolvedAt = now;
       match.resolutionNote = resolutionNote;
+      match.timeline.push({ at: now, event: 'RESOLVED', detail: resolutionNote });
       this.metrics.ticketsResolved++;
     }
     return match;
@@ -300,7 +459,7 @@ export class DispatchRelayStore {
   snapshot() {
     return {
       metrics: { ...this.metrics },
-      services: Object.values(SERVICE_CATALOG),
+      services: Object.values(this.services),
       incidents: this.incidents.slice(0, 20),
       toolTrace: this.toolTrace.slice(0, 20),
       callEvents: this.callEvents.slice(0, 20),
@@ -355,6 +514,9 @@ export class DispatchRelayStore {
       '# HELP relayops_call_status_events_total Total Twilio call status webhook events recorded',
       '# TYPE relayops_call_status_events_total counter',
       `relayops_call_status_events_total ${this.metrics.callStatusEventsTotal}`,
+      '# HELP relayops_runbooks_executed_total Total automated SRE runbook mitigations triggered',
+      '# TYPE relayops_runbooks_executed_total counter',
+      `relayops_runbooks_executed_total ${this.metrics.runbooksExecutedTotal}`,
       '# HELP relayops_ws_active Current active ConversationRelay WebSocket connections',
       '# TYPE relayops_ws_active gauge',
       `relayops_ws_active ${this.metrics.wsActive}`,
@@ -490,6 +652,20 @@ const RELAYOPS_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'execute_runbook',
+      description: 'Execute automated remediation runbook for a degraded service or INC-xxx ticket.',
+      parameters: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'Service key (payments, auth, inference, database) or INC-xxx ID.' },
+        },
+        required: ['target'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'trigger_handoff',
       description: 'End the voice session and warm-transfer to human incident commander with handoffData.',
       parameters: {
@@ -507,7 +683,7 @@ function executeToolCall(name, args, session) {
   const safeArgs = args && typeof args === 'object' ? args : {};
   if (name === 'lookup_telemetry') {
     const key = safeArgs.serviceKey;
-    const result = key && SERVICE_CATALOG[key] ? SERVICE_CATALOG[key] : SERVICE_CATALOG;
+    const result = key && session.store.services[key] ? session.store.services[key] : session.store.services;
     session.store.recordToolCall({
       sessionId: session.sessionId,
       callSid: session.callSid,
@@ -516,6 +692,18 @@ function executeToolCall(name, args, session) {
       result,
     });
     return result;
+  }
+  if (name === 'execute_runbook') {
+    const target = String(safeArgs.target || safeArgs.serviceKey || safeArgs.ticketId || session.callSid);
+    const res = session.store.executeRunbook(target, 'llm_voice_tool');
+    session.store.recordToolCall({
+      sessionId: session.sessionId,
+      callSid: session.callSid,
+      tool: 'execute_runbook',
+      args: { target },
+      result: res,
+    });
+    return res;
   }
   if (name === 'open_incident') {
     const ticket = session.store.createTicket({
@@ -621,8 +809,8 @@ export async function maybeCallOpenAiBrain({
   const systemPrompt = [
     'You are RelayOps, a concise real-time voice incident triage agent over Twilio ConversationRelay.',
     'Keep spoken answers under 45 words, clear for Text-to-Speech, with zero markdown or bullet symbols.',
-    'Call the provided SRE tools whenever opening, acknowledging, resolving, switching language, or escalating incidents.',
-    `Known live telemetry: ${JSON.stringify(SERVICE_CATALOG)}.${interruptHint}`,
+    'Call the provided SRE tools whenever opening, acknowledging, resolving, executing runbooks, switching language, or escalating incidents.',
+    `Known live telemetry: ${JSON.stringify(session.store.services)}.${interruptHint}`,
   ].join(' ');
 
   const messages = [
@@ -849,8 +1037,11 @@ export class ConversationRelaySession {
     const initialLang = this.customParameters.lang || msg.lang;
     if (new Set(['en-US', 'es-ES', 'fr-FR', 'ja-JP']).has(initialLang)) {
       this.language = initialLang;
+      if (initialLang !== 'en-US') {
+        this.useLocalizedReplies = true;
+      }
     }
-    this.store.sessions.set(this.sessionId, this);
+    this.store.registerSession(this);
     this.store.metrics.sessionsTotal++;
     this.#pushTranscript({
       role: 'system',
@@ -903,11 +1094,11 @@ export class ConversationRelaySession {
           formatSpeech(this.#replyLang(), 'dtmfAck', { id: ack.id, service: ack.service, runbook: ack.runbook })
         );
       } else {
-        this.#recordTool('lookup_telemetry', { digit: '1' }, { services: Object.keys(SERVICE_CATALOG) });
-        const summary = Object.values(SERVICE_CATALOG)
+        this.#recordTool('lookup_telemetry', { digit: '1' }, { services: Object.keys(this.store.services) });
+        const summary = Object.values(this.store.services)
           .map((s) => `${s.name} is ${s.status}`)
           .join(', ');
-        await this.#streamSpeech(`Current cluster health: ${summary}. Describe any alert to open a ticket.`);
+        await this.#streamSpeech(formatSpeech(this.#replyLang(), 'clusterHealth', { summary }));
       }
       return;
     }
@@ -918,10 +1109,11 @@ export class ConversationRelaySession {
         severity: 'SEV-2',
         summary: 'Caller pressed DTMF 2 to page backup on-call engineer',
         callSid: this.callSid,
+        source: 'dtmf',
       });
       this.#recordTool('page_backup', { digit: '2' }, { ticketId: ticket.id, oncall: ticket.oncall });
       await this.#streamSpeech(
-        `Backup engineer paged and ticket ${ticket.id} logged for ${ticket.oncall}. Press 9 to warm transfer now.`
+        formatSpeech(this.#replyLang(), 'dtmfBackupPaged', { id: ticket.id, oncall: ticket.oncall })
       );
       return;
     }
@@ -1066,10 +1258,10 @@ export class ConversationRelaySession {
       return;
     }
 
-    if (/goodbye|hang up|end call|all set/.test(lower)) {
+    if (/goodbye|hang up|end call|all set|adios|au revoir|sayonara/.test(lower)) {
       this.ended = true;
       this.#recordTool('trigger_handoff', { reason: 'caller_resolved' }, { ended: true });
-      await this.#streamSpeech('Closing the RelayOps triage session. Stay safe on call.');
+      await this.#streamSpeech(formatSpeech(replyLang, 'goodbye'));
       this.ws.sendJson({
         type: 'end',
         handoffData: JSON.stringify({
@@ -1081,6 +1273,16 @@ export class ConversationRelaySession {
       return;
     }
 
+    if (/(runbook|remediate|mitigate|drain|restart worker)/.test(lower)) {
+      const target = targetId || detectServiceFromText(fullPrompt) || this.callSid;
+      const runResult = this.store.executeRunbook(target, 'voice_triage');
+      this.#recordTool('execute_runbook', { target }, runResult);
+      await this.#streamSpeech(
+        `${ackPrefix}${formatSpeech(replyLang, 'runbookExecuted', runResult)}`
+      );
+      return;
+    }
+
     if (/escalate|transfer|human|commander/.test(lower)) {
       const svcKey = detectServiceFromText(fullPrompt) || 'database';
       const ticket = this.store.createTicket({
@@ -1088,12 +1290,18 @@ export class ConversationRelaySession {
         severity: 'SEV-1',
         summary: fullPrompt,
         callSid: this.callSid,
+        source: 'voice',
       });
       this.store.metrics.escalationsTotal++;
       this.ended = true;
       this.#recordTool('trigger_handoff', { reason: 'voice_escalation', service: ticket.service }, { ticketId: ticket.id });
       await this.#streamSpeech(
-        `${ackPrefix}Created ${ticket.severity} ticket ${ticket.id} for ${ticket.service} and transferring to ${ticket.oncall}.`
+        `${ackPrefix}${formatSpeech(replyLang, 'escalated', {
+          severity: ticket.severity,
+          id: ticket.id,
+          service: ticket.service,
+          oncall: ticket.oncall,
+        })}`
       );
       this.ws.sendJson({
         type: 'end',
@@ -1113,11 +1321,17 @@ export class ConversationRelaySession {
     const svcKey = detectServiceFromText(fullPrompt);
     const severity = detectSeverityFromText(fullPrompt);
     if (svcKey) {
-      const svc = SERVICE_CATALOG[svcKey];
+      const svc = this.store.services[svcKey];
       if (/check|status|health|how is/.test(lower) && severity === 'SEV-3') {
         this.#recordTool('lookup_telemetry', { service: svc.name }, { status: svc.status, p99Ms: svc.p99Ms });
         await this.#streamSpeech(
-          `${ackPrefix}${svc.name} is ${svc.status} with p99 latency ${svc.p99Ms} milliseconds and ${svc.errorRatePct} percent errors. ${svc.runbook}`
+          `${ackPrefix}${formatSpeech(replyLang, 'serviceHealth', {
+            service: svc.name,
+            status: svc.status,
+            p99Ms: svc.p99Ms,
+            errorRatePct: svc.errorRatePct,
+            runbook: svc.runbook,
+          })}`
         );
         return;
       }
@@ -1126,6 +1340,7 @@ export class ConversationRelaySession {
         severity,
         summary: fullPrompt,
         callSid: this.callSid,
+        source: 'voice',
       });
       this.#recordTool('open_incident', { service: svc.name, severity }, { id: ticket.id });
       await this.#streamSpeech(
@@ -1142,12 +1357,12 @@ export class ConversationRelaySession {
     }
 
     if (/status|health|overview|report/.test(lower)) {
-      const degraded = Object.values(SERVICE_CATALOG)
+      const degraded = Object.values(this.store.services)
         .filter((s) => s.status !== 'healthy')
         .map((s) => `${s.name} ${s.status}`);
       this.#recordTool('lookup_telemetry', { scope: 'cluster' }, { degraded });
       await this.#streamSpeech(
-        `Active alerts on ${degraded.join(' and ')}. Name a service like payments or database to open a ticket.`
+        formatSpeech(replyLang, 'degradedOverview', { degraded: degraded.join(', ') || 'none' })
       );
       return;
     }
@@ -1157,10 +1372,11 @@ export class ConversationRelaySession {
       severity,
       summary: fullPrompt,
       callSid: this.callSid,
+      source: 'voice',
     });
     this.#recordTool('open_incident', { service: 'general-platform', severity }, { id: ticket.id });
     await this.#streamSpeech(
-      `Captured ${ticket.severity} incident ${ticket.id}. Specify payments, database, auth, or inference for targeted telemetry and runbooks.`
+      formatSpeech(replyLang, 'generalCaptured', { severity: ticket.severity, id: ticket.id })
     );
   }
 

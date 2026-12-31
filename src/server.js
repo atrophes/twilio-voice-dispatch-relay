@@ -121,6 +121,16 @@ function cleanNote(value, fallback) {
   return cleaned ? cleaned.slice(0, 280) : fallback;
 }
 
+function parseSafeUrl(req) {
+  try {
+    const rawHost = String(req.headers.host || '127.0.0.1');
+    if (!/^[a-zA-Z0-9._:-]+$/.test(rawHost)) return null;
+    return new URL(req.url || '/', `http://${rawHost}`);
+  } catch {
+    return null;
+  }
+}
+
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
@@ -143,14 +153,77 @@ export function createRelayServer(options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const twilioAccountSid = options.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '';
   const twilioFromNumber = options.twilioFromNumber ?? process.env.TWILIO_FROM_NUMBER ?? '';
+  const trustProxy = Boolean(options.trustProxy);
   const maxConcurrentWs = options.maxConcurrentWs ?? 64;
   const rateLimiter = new SlidingWindowRateLimiter({
     windowMs: options.rateLimitWindowMs ?? 10_000,
     maxRequests: options.rateLimitMaxRequests ?? 120,
   });
 
+  async function dispatchOutboundCall({ req, toNumber, lang = 'en-US', interruptSensitivity = 'medium' }) {
+    const langProfile = resolveLanguageProfile(lang);
+    const sensitivity = resolveInterruptSensitivity(interruptSensitivity);
+    const host = publicHost || (trustProxy && req.headers['x-forwarded-host']) || req.headers.host || '127.0.0.1:8790';
+    const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}&sensitivity=${encodeURIComponent(sensitivity)}`;
+    const statusCallbackUrl = `https://${host}/twiml/status`;
+    if (!twilioAccountSid || !authToken || !twilioFromNumber) {
+      store.recordToolCall({
+        sessionId: 'outbound-dispatch',
+        callSid: 'DRY-RUN',
+        tool: 'dispatch_outbound_call',
+        args: { to: toNumber, lang: langProfile.language, sensitivity, dryRun: true },
+        result: { twimlUrl, statusCallbackUrl },
+      });
+      return {
+        status: 200,
+        payload: {
+          ok: true,
+          dryRun: true,
+          to: toNumber,
+          twimlUrl,
+          statusCallbackUrl,
+          note: 'Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER to place live calls.',
+        },
+      };
+    }
+    const form = new URLSearchParams({
+      To: toNumber,
+      From: twilioFromNumber,
+      Url: twimlUrl,
+      StatusCallback: statusCallbackUrl,
+      StatusCallbackMethod: 'POST',
+    });
+    const auth = Buffer.from(`${twilioAccountSid}:${authToken}`, 'utf8').toString('base64');
+    const twilioRes = await fetchImpl(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioAccountSid)}/Calls.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    const twilioData = await twilioRes.json().catch(() => ({}));
+    return {
+      status: twilioRes.ok ? 201 : 502,
+      payload: {
+        ok: twilioRes.ok,
+        dryRun: false,
+        callSid: twilioData.sid || null,
+        status: twilioData.status || twilioRes.status,
+      },
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const reqUrl = parseSafeUrl(req);
+    if (!reqUrl) {
+      sendJson(res, 400, { error: 'invalid_request_url' });
+      return;
+    }
     const pathname = reqUrl.pathname;
 
     if (
@@ -158,9 +231,8 @@ export function createRelayServer(options = {}) {
       pathname === '/twiml/voice' ||
       pathname === '/twiml/status'
     ) {
-      const clientKey = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
-        .split(',')[0]
-        .trim();
+      const forwarded = trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
+      const clientKey = forwarded || req.socket?.remoteAddress || 'local';
       const limitResult = rateLimiter.check(clientKey);
       if (!limitResult.allowed) {
         store.metrics.rateLimitedTotal++;
@@ -184,7 +256,7 @@ export function createRelayServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         service: 'twilio-voice-dispatch-relay',
-        version: '0.5.0',
+        version: '0.6.0',
         signatureRequired: Boolean(authToken),
         llmEnabled: Boolean(openAiKey),
         wsActive: store.metrics.wsActive,
@@ -249,6 +321,7 @@ export function createRelayServer(options = {}) {
         severity,
         summary,
         callSid: String(body.callSid || 'WEBHOOK-ALERT'),
+        source: 'webhook',
       });
       store.recordToolCall({
         sessionId: 'webhook-ingest',
@@ -257,7 +330,27 @@ export function createRelayServer(options = {}) {
         args: { serviceKey, severity },
         result: { id: ticket.id, status: ticket.status },
       });
-      sendJson(res, 201, { ok: true, incident: ticket });
+      let outboundDispatch = null;
+      const dispatchTo = String(body.dispatchTo || '').trim();
+      if (dispatchTo) {
+        if (!/^\+[1-9]\d{6,14}$/.test(dispatchTo)) {
+          sendJson(res, 400, { error: 'valid_e164_dispatchTo_required' });
+          return;
+        }
+        const dispatched = await dispatchOutboundCall({
+          req,
+          toNumber: dispatchTo,
+          lang: body.lang || 'en-US',
+          interruptSensitivity: body.interruptSensitivity || 'medium',
+        });
+        outboundDispatch = dispatched.payload;
+        ticket.timeline.push({
+          at: new Date().toISOString(),
+          event: 'OUTBOUND_DISPATCH',
+          detail: `${dispatchTo} (dryRun=${Boolean(outboundDispatch.dryRun)})`,
+        });
+      }
+      sendJson(res, 201, { ok: true, incident: ticket, outboundDispatch });
       return;
     }
 
@@ -284,56 +377,13 @@ export function createRelayServer(options = {}) {
         sendJson(res, 400, { error: 'valid_e164_to_required' });
         return;
       }
-      const langProfile = resolveLanguageProfile(body.lang || 'en-US');
-      const sensitivity = resolveInterruptSensitivity(body.interruptSensitivity || 'medium');
-      const host = publicHost || req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790';
-      const twimlUrl = `https://${host}/twiml/voice?lang=${encodeURIComponent(langProfile.language)}&sensitivity=${encodeURIComponent(sensitivity)}`;
-      const statusCallbackUrl = `https://${host}/twiml/status`;
-      if (!twilioAccountSid || !authToken || !twilioFromNumber) {
-        store.recordToolCall({
-          sessionId: 'outbound-dispatch',
-          callSid: 'DRY-RUN',
-          tool: 'dispatch_outbound_call',
-          args: { to: toNumber, lang: langProfile.language, sensitivity, dryRun: true },
-          result: { twimlUrl, statusCallbackUrl },
-        });
-        sendJson(res, 200, {
-          ok: true,
-          dryRun: true,
-          to: toNumber,
-          twimlUrl,
-          statusCallbackUrl,
-          note: 'Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER to place live calls.',
-        });
-        return;
-      }
-      const form = new URLSearchParams({
-        To: toNumber,
-        From: twilioFromNumber,
-        Url: twimlUrl,
-        StatusCallback: statusCallbackUrl,
-        StatusCallbackMethod: 'POST',
+      const { status, payload } = await dispatchOutboundCall({
+        req,
+        toNumber,
+        lang: body.lang || 'en-US',
+        interruptSensitivity: body.interruptSensitivity || 'medium',
       });
-      const auth = Buffer.from(`${twilioAccountSid}:${authToken}`, 'utf8').toString('base64');
-      const twilioRes = await fetchImpl(
-        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioAccountSid)}/Calls.json`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: form.toString(),
-          signal: AbortSignal.timeout(5000),
-        }
-      );
-      const twilioData = await twilioRes.json().catch(() => ({}));
-      sendJson(res, twilioRes.ok ? 201 : 502, {
-        ok: twilioRes.ok,
-        dryRun: false,
-        callSid: twilioData.sid || null,
-        status: twilioData.status || twilioRes.status,
-      });
+      sendJson(res, status, payload);
       return;
     }
 
@@ -346,6 +396,36 @@ export function createRelayServer(options = {}) {
         'Cache-Control': 'no-store',
       });
       res.end(md);
+      return;
+    }
+
+    const detailMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)$/i);
+    if (detailMatch && req.method === 'GET') {
+      const detail = store.getIncidentDetail(detailMatch[1]);
+      if (!detail) {
+        sendJson(res, 404, { error: 'incident_not_found' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, ...detail });
+      return;
+    }
+
+    const runbookMatch = pathname.match(/^\/api\/incidents\/(INC-\d+)\/runbook$/i);
+    if (runbookMatch && req.method === 'POST') {
+      const existing = store.findIncident(runbookMatch[1]);
+      if (!existing) {
+        sendJson(res, 404, { error: 'incident_not_found' });
+        return;
+      }
+      const result = store.executeRunbook(existing.id, 'studio-http');
+      store.recordToolCall({
+        sessionId: 'studio-http',
+        callSid: existing.callSid,
+        tool: 'execute_runbook',
+        args: { id: existing.id },
+        result,
+      });
+      sendJson(res, 200, { ok: true, remediation: result, incident: existing });
       return;
     }
 
@@ -561,9 +641,9 @@ export function createRelayServer(options = {}) {
   });
 
   server.on('upgrade', (req, socket) => {
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-    if (reqUrl.pathname !== '/ws/conversation-relay') {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    const reqUrl = parseSafeUrl(req);
+    if (!reqUrl || reqUrl.pathname !== '/ws/conversation-relay') {
+      socket.write(!reqUrl ? 'HTTP/1.1 400 Bad Request\r\n\r\n' : 'HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
       return;
     }

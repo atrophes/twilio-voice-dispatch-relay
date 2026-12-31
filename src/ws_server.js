@@ -149,6 +149,11 @@ export class MinimalWsSocket {
         return;
       }
 
+      if (![0x0, 0x1, 0x2, 0x8, 0x9, 0xA].includes(opcode)) {
+        this.close(1002, 'unsupported opcode');
+        return;
+      }
+
       if (opcode < 0x8) {
         if (opcode === 0x0 && this.fragmentOpcode === null) {
           this.close(1002, 'unexpected continuation frame');
@@ -184,7 +189,11 @@ export class MinimalWsSocket {
       }
 
       if (opcode === 0x8) {
-        // Close frame
+        // Close frame (RFC 6455 §5.5.1: body must be 0 or >= 2 bytes)
+        if (rawPayload.length === 1) {
+          this.close(1002, 'invalid close payload');
+          return;
+        }
         const code = rawPayload.length >= 2 ? rawPayload.readUInt16BE(0) : 1000;
         const reason = rawPayload.length > 2 ? rawPayload.subarray(2).toString('utf8') : '';
         this.close(code, reason);
@@ -224,6 +233,9 @@ export class MinimalWsSocket {
         this.fragmentOpcode = null;
         if (finalOpcode === 0x1) {
           this.#emit('message', full.toString('utf8'));
+        } else if (finalOpcode === 0x2) {
+          this.close(1003, 'binary frames are not supported');
+          return;
         }
       }
     }

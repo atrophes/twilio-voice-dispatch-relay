@@ -72,11 +72,20 @@ async function refreshState() {
         const card = document.createElement('div');
         card.className = inc.status === 'RESOLVED' ? 'ticket resolved' : 'ticket';
         const info = document.createElement('span');
-        info.textContent = `${inc.id} [${inc.severity}] ${inc.service} (${inc.status}) — ${inc.summary}`;
+        const srcTag = inc.source ? `[${inc.source}] ` : '';
+        info.textContent = `${inc.id} [${inc.severity}] ${srcTag}${inc.service} (${inc.status}) — ${inc.summary}`;
         card.appendChild(info);
         if (inc.status !== 'RESOLVED') {
           const actions = document.createElement('div');
           actions.className = 'ticket-actions';
+          const runBtn = document.createElement('button');
+          runBtn.type = 'button';
+          runBtn.textContent = 'Runbook';
+          runBtn.addEventListener('click', async () => {
+            await fetch(`/api/incidents/${encodeURIComponent(inc.id)}/runbook`, { method: 'POST' });
+            refreshState();
+          });
+          actions.appendChild(runBtn);
           if (inc.status === 'OPEN') {
             const ackBtn = document.createElement('button');
             ackBtn.type = 'button';
