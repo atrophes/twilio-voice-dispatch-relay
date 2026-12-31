@@ -1,0 +1,94 @@
+name: Build Demo Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install media and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core poppler-utils
+          python -m pip install --upgrade pillow reportlab
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee "$RUNNER_TEMP/twilio-test.log"
+
+      - name: Run benchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run bench 2>&1 | tee "$RUNNER_TEMP/twilio-bench.log"
+
+      - name: Build demo PDF and MP4
+        run: |
+          python .github/scripts/build_demo_assets.py \
+            --test-output "$RUNNER_TEMP/twilio-test.log" \
+            --bench-output "$RUNNER_TEMP/twilio-bench.log" \
+            --output-dir dist
+          test -s dist/twilio-voice-dispatch-relay-pitch-deck.pdf
+          test -s dist/twilio-voice-dispatch-relay-demo.mp4
+          pdfinfo dist/twilio-voice-dispatch-relay-pitch-deck.pdf | grep -E 'Pages:[[:space:]]+8'
+          ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 dist/twilio-voice-dispatch-relay-demo.mp4
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view demo-release-v1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload demo-release-v1 \
+              dist/twilio-voice-dispatch-relay-demo.mp4 \
+              dist/twilio-voice-dispatch-relay-pitch-deck.pdf \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create demo-release-v1 \
+              dist/twilio-voice-dispatch-relay-demo.mp4 \
+              dist/twilio-voice-dispatch-relay-pitch-deck.pdf \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title 'RelayOps demo release v1' \
+              --notes 'Cloud-built 1080p demo and 16:9 pitch deck generated from the verified source tree.'
+          fi
+
+      - name: Optional Vimeo TUS upload
+        if: env.HAS_VIMEO == 'true'
+        env:
+          HAS_VIMEO: ${{ secrets.VIMEO_ACCESS_TOKEN != '' }}
+          VIMEO_ACCESS_TOKEN: ${{ secrets.VIMEO_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          size=$(stat -c '%s' dist/twilio-voice-dispatch-relay-demo.mp4)
+          response=$(curl --fail-with-body -sS -X POST 'https://api.vimeo.com/me/videos' \
+            -H "Authorization: bearer $VIMEO_ACCESS_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -H "Upload-Length: $size" \
+            -d "{\"upload\":{\"approach\":\"tus\",\"size\":$size},\"name\":\"RelayOps Voice Dispatch Demo v1\"}")
+          upload_link=$(python -c 'import json,sys; print(json.load(sys.stdin)["upload"]["upload_link"])' <<<"$response")
+          curl --fail-with-body -sS -X PATCH "$upload_link" \
+            -H 'Tus-Resumable: 1.0.0' \
+            -H 'Upload-Offset: 0' \
+            -H 'Content-Type: application/offset+octet-stream' \
+            --data-binary @dist/twilio-voice-dispatch-relay-demo.mp4
