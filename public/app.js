@@ -159,7 +159,7 @@ async function refreshState() {
       (s) => `SESSION ${s.sessionId} [${s.language}] turns=${s.turns} interrupts=${s.interruptedCount}${s.ended ? ' (ENDED)' : ''}`
     );
     const callRows = (data.callEvents || []).slice(0, 4).map(
-      (c) => `${c.id} ${c.callSid} -> ${c.callStatus}${c.durationSec !== null ? ` (${c.durationSec}s)` : ''}`
+      (c) => `${c.id} ${c.callSid} -> ${c.callStatus}${c.durationSec !== null ? ` (${c.durationSec}s)` : ''}${c.handoffReason ? ` [${c.handoffReason}]` : ''}`
     );
     const combinedEvents = [...sessionRows, ...callRows];
     if (!combinedEvents.length) {

@@ -153,6 +153,10 @@ export class MinimalWsSocket {
         this.close(1002, 'unsupported opcode');
         return;
       }
+      if (opcode === 0x2) {
+        this.close(1003, 'binary frames are not supported');
+        return;
+      }
 
       if (opcode < 0x8) {
         if (opcode === 0x0 && this.fragmentOpcode === null) {

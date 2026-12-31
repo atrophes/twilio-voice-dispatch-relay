@@ -116,6 +116,46 @@ export function buildConversationRelayTwiml({
 }
 
 /**
+ * Builds valid TwiML for Twilio's <Connect action="..."> callback after ConversationRelay ends.
+ */
+export function buildConnectHandoffTwiml({
+  handoffData = '',
+  sessionStatus = 'ended',
+  escalationNumber = '',
+} = {}) {
+  let parsed = null;
+  if (handoffData && typeof handoffData === 'string') {
+    try {
+      const obj = JSON.parse(handoffData);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        parsed = obj;
+      }
+    } catch {
+      parsed = null;
+    }
+  } else if (handoffData && typeof handoffData === 'object' && !Array.isArray(handoffData)) {
+    parsed = handoffData;
+  }
+
+  const reason = String(parsed?.reason || '').trim();
+  const ticketRef = parsed?.ticketId || (Array.isArray(parsed?.openTickets) ? parsed.openTickets.join(', ') : '');
+  const cleanEscalation = /^\+[1-9]\d{6,14}$/.test(String(escalationNumber || '').trim())
+    ? String(escalationNumber).trim()
+    : '';
+
+  if (reason === 'caller_resolved' || String(sessionStatus).toLowerCase() === 'failed') {
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Hangup />\n</Response>\n';
+  }
+
+  const refSuffix = ticketRef ? ` Reference ${escapeXml(ticketRef)}.` : '';
+  if (cleanEscalation) {
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Say>Connecting you to the on-call incident commander now.${refSuffix}</Say>\n  <Dial>${escapeXml(cleanEscalation)}</Dial>\n</Response>\n`;
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Say>Escalation logged for the on-call incident commander.${refSuffix} Goodbye.</Say>\n  <Hangup />\n</Response>\n`;
+}
+
+/**
  * Computes Twilio's canonical HMAC-SHA1 signature over URL + sorted POST params.
  * See Twilio webhook & WebSocket handshake security specification.
  */

@@ -16,7 +16,11 @@ const LOCALIZED_TEMPLATES = {
       `Logged ${severity} ticket ${id} for ${service}, currently ${status} at ${p99Ms} milliseconds p99. ${runbook} Press 1 to acknowledge or 9 to escalate.`,
     ticketResolved: ({ id, service }) =>
       `Ticket ${id} for ${service} is now marked resolved. Anything else before we close the bridge?`,
+    ticketStatus: ({ id, severity, service, status, oncall }) =>
+      `Ticket ${id} is ${severity} for ${service}, status ${status}. Assigned to ${oncall}.`,
     ticketNotFound: ({ id }) => `Ticket ${id} was not found in the active incident ledger.`,
+    dtmfUnknown: ({ digit }) =>
+      `Received keypad ${digit}. RelayOps menu: press 1 for cluster health or acknowledgment, 2 to page backup, 9 to escalate, or 0 to repeat.`,
     dtmfAck: ({ id, service, runbook }) =>
       `Ticket ${id} for ${service} is now marked acknowledged. Follow runbook ${runbook}`,
     dtmfHelp: () =>
@@ -44,7 +48,11 @@ const LOCALIZED_TEMPLATES = {
       `Ticket ${severity} ${id} registrado para ${service}, estado ${status} con ${p99Ms} milisegundos p99. ${runbook} Pulsa 1 para confirmar o 9 para escalar.`,
     ticketResolved: ({ id, service }) =>
       `El ticket ${id} para ${service} ha sido marcado como resuelto. Algo mas antes de cerrar la llamada?`,
+    ticketStatus: ({ id, severity, service, status, oncall }) =>
+      `El ticket ${id} es ${severity} para ${service}, estado ${status}. Asignado a ${oncall}.`,
     ticketNotFound: ({ id }) => `El ticket ${id} no fue encontrado en el registro activo.`,
+    dtmfUnknown: ({ digit }) =>
+      `Tecla ${digit} recibida. Menu RelayOps: pulsa 1 para salud o confirmar, 2 para alertar respaldo, 9 para escalar o 0 para repetir.`,
     dtmfAck: ({ id, service, runbook }) =>
       `El ticket ${id} para ${service} fue confirmado. Sigue el runbook ${runbook}`,
     dtmfHelp: () =>
@@ -72,7 +80,11 @@ const LOCALIZED_TEMPLATES = {
       `Ticket ${severity} ${id} cree pour ${service}, etat ${status} a ${p99Ms} millisecondes p99. ${runbook} Appuyez sur 1 pour acquitter ou 9 pour escalader.`,
     ticketResolved: ({ id, service }) =>
       `Le ticket ${id} pour ${service} est marque comme resolu. Autre chose avant de fermer le pont?`,
+    ticketStatus: ({ id, severity, service, status, oncall }) =>
+      `Le ticket ${id} est ${severity} pour ${service}, statut ${status}. Assigne a ${oncall}.`,
     ticketNotFound: ({ id }) => `Le ticket ${id} est introuvable dans le registre actif.`,
+    dtmfUnknown: ({ digit }) =>
+      `Touche ${digit} recue. Menu RelayOps: appuyez sur 1 pour sante ou acquitter, 2 pour renfort, 9 pour escalader ou 0 pour repeter.`,
     dtmfAck: ({ id, service, runbook }) =>
       `Le ticket ${id} pour ${service} est acquitte. Suivez le runbook ${runbook}`,
     dtmfHelp: () =>
@@ -100,7 +112,11 @@ const LOCALIZED_TEMPLATES = {
       `${service} no ${severity} chiketto ${id} o sakusei shimashita. Jotai ${status}, p99 ${p99Ms} miri byo desu. ${runbook} 1 de kakunin, 9 de esukaresyon shimasu.`,
     ticketResolved: ({ id, service }) =>
       `${service} no chiketto ${id} o kaiketsu zumi ni shimashita. Hoka ni gozaimasu ka?`,
+    ticketStatus: ({ id, severity, service, status, oncall }) =>
+      `Chiketto ${id} wa ${service} no ${severity}, jotai ${status}, tanto ${oncall} desu.`,
     ticketNotFound: ({ id }) => `Chiketto ${id} ga mitsukarimasen deshita.`,
+    dtmfUnknown: ({ digit }) =>
+      `Kipaddo ${digit} o uketsukemashita. 1 de kakunin, 2 de backup tsuchi, 9 de esukaresyon, 0 de kurikaeshi desu.`,
     dtmfAck: ({ id, service, runbook }) =>
       `${service} no chiketto ${id} o kakunin shimashita. Runbook ${runbook}`,
     dtmfHelp: () =>
@@ -277,9 +293,20 @@ export class DispatchRelayStore {
   }
 
   executeRunbook(serviceKeyOrTicketId, actor = 'relayops') {
-    let targetIncident = this.findIncident(serviceKeyOrTicketId);
-    let resolvedKey = targetIncident ? targetIncident.serviceKey : serviceKeyOrTicketId;
-    const found = this.getServiceByKeyOrName(resolvedKey);
+    const rawKey = String(serviceKeyOrTicketId || '').trim();
+    let targetIncident = this.findIncident(rawKey);
+    let resolvedKey = targetIncident ? targetIncident.serviceKey : rawKey;
+    let found = this.getServiceByKeyOrName(resolvedKey);
+    if (!targetIncident && !found && rawKey && !/^INC-\d+$/i.test(rawKey)) {
+      targetIncident =
+        this.incidents.find((t) => t.callSid === rawKey && t.status !== 'RESOLVED') ||
+        this.incidents.find((t) => t.callSid === rawKey) ||
+        null;
+      if (targetIncident) {
+        resolvedKey = targetIncident.serviceKey;
+        found = this.getServiceByKeyOrName(resolvedKey);
+      }
+    }
     const svcKey = found ? found.key : null;
     const svc = found ? found.service : null;
     const now = new Date().toISOString();
@@ -329,7 +356,7 @@ export class DispatchRelayStore {
     };
   }
 
-  recordCallStatus({ callSid, callStatus, direction = 'inbound', durationSec = null, from = '', to = '' }) {
+  recordCallStatus({ callSid, callStatus, direction = 'inbound', durationSec = null, from = '', to = '', handoffReason = '' }) {
     const entry = {
       id: `CALL-${++this.metrics.callStatusEventsTotal}`,
       at: new Date().toISOString(),
@@ -339,10 +366,25 @@ export class DispatchRelayStore {
       durationSec: durationSec !== null && Number.isFinite(Number(durationSec)) ? Number(durationSec) : null,
       from: String(from || '').slice(0, 32),
       to: String(to || '').slice(0, 32),
+      handoffReason: String(handoffReason || '').slice(0, 64),
     };
     this.callEvents.unshift(entry);
     if (this.callEvents.length > 50) this.callEvents.pop();
     return entry;
+  }
+
+  recordHandoffTimeline({ callSid, ticketIds = [], summary = 'Connect handoff completed' }) {
+    const now = new Date().toISOString();
+    const idSet = new Set(ticketIds.map((id) => String(id || '').trim().toUpperCase()).filter(Boolean));
+    for (const inc of this.incidents) {
+      if (idSet.has(inc.id) || (callSid && inc.callSid === callSid && inc.status !== 'RESOLVED')) {
+        inc.timeline.push({
+          at: now,
+          event: 'HANDOFF_ACTION',
+          detail: String(summary || 'Connect handoff completed').slice(0, 180),
+        });
+      }
+    }
   }
 
   recordToolCall({ sessionId, callSid, tool, args = {}, result = {} }) {
@@ -417,10 +459,10 @@ export class DispatchRelayStore {
 
   acknowledgeIncident(ticketIdOrCallSid, ackNote = 'Acknowledged via RelayOps dispatch') {
     const rawKey = String(ticketIdOrCallSid || '').trim();
+    if (!rawKey) return null;
     let match = this.findIncident(rawKey);
     if (!match && !/^INC-\d+$/i.test(rawKey)) {
-      match = this.incidents.find((t) => t.callSid === rawKey && t.status === 'OPEN') ||
-        this.incidents.find((t) => t.status === 'OPEN');
+      match = this.incidents.find((t) => t.callSid === rawKey && t.status === 'OPEN');
     }
     if (!match) return null;
     if (match.status === 'OPEN') {
@@ -445,10 +487,10 @@ export class DispatchRelayStore {
 
   resolveIncident(ticketIdOrCallSid, resolutionNote = 'Resolved via RelayOps dispatch') {
     const rawKey = String(ticketIdOrCallSid || '').trim();
+    if (!rawKey) return null;
     let match = this.findIncident(rawKey);
     if (!match && !/^INC-\d+$/i.test(rawKey)) {
-      match = this.incidents.find((t) => t.callSid === rawKey && t.status !== 'RESOLVED') ||
-        this.incidents.find((t) => t.status !== 'RESOLVED');
+      match = this.incidents.find((t) => t.callSid === rawKey && t.status !== 'RESOLVED');
     }
     if (!match) return null;
     if (match.status !== 'RESOLVED') {
@@ -567,7 +609,8 @@ export class DispatchRelayStore {
     } else {
       for (const ev of this.callEvents.slice(0, 15)) {
         const dur = ev.durationSec !== null ? ` (${ev.durationSec}s)` : '';
-        lines.push(`- \`${ev.at}\` **${sanitizeMdText(ev.callSid, 48)}** -> \`${sanitizeMdText(ev.callStatus, 24)}\`${dur}`);
+        const ho = ev.handoffReason ? ` [handoff: ${sanitizeMdText(ev.handoffReason, 48)}]` : '';
+        lines.push(`- \`${ev.at}\` **${sanitizeMdText(ev.callSid, 48)}** -> \`${sanitizeMdText(ev.callStatus, 24)}\`${dur}${ho}`);
       }
     }
     lines.push('', '## Recent Agentic Tool Trace');
@@ -1141,7 +1184,7 @@ export class ConversationRelaySession {
       return;
     }
 
-    await this.#streamSpeech(`Received keypad ${digit}. ${formatSpeech(this.#replyLang(), 'dtmfHelp')}`);
+    await this.#streamSpeech(formatSpeech(this.#replyLang(), 'dtmfUnknown', { digit }));
   }
 
   async #switchLanguage(targetLang) {
@@ -1252,12 +1295,18 @@ export class ConversationRelaySession {
       return;
     }
 
-    if (targetId && /(status|check|detail|update)/.test(lower)) {
+    if (targetId && /(status|check|detail|update|estado|statut|kakunin)/.test(lower)) {
       const inc = this.store.findIncident(targetId);
       if (inc) {
         this.#recordTool('lookup_incident', { id: inc.id }, { status: inc.status, severity: inc.severity });
         await this.#streamSpeech(
-          `${ackPrefix}Ticket ${inc.id} is ${inc.severity} for ${inc.service}, status ${inc.status}. Assigned to ${inc.oncall}.`
+          `${ackPrefix}${formatSpeech(replyLang, 'ticketStatus', {
+            id: inc.id,
+            severity: inc.severity,
+            service: inc.service,
+            status: inc.status,
+            oncall: inc.oncall,
+          })}`
         );
       } else {
         await this.#streamSpeech(formatSpeech(replyLang, 'ticketNotFound', { id: targetId }));
@@ -1280,7 +1329,7 @@ export class ConversationRelaySession {
       return;
     }
 
-    if (/(runbook|remediate|mitigate|drain|restart worker)/.test(lower)) {
+    if (/(runbook|remediate|mitigate|remediar|mitigar|resoudre|drain|restart worker)/.test(lower)) {
       const target = targetId || detectServiceFromText(fullPrompt) || this.callSid;
       const runResult = this.store.executeRunbook(target, 'voice_triage');
       this.#recordTool('execute_runbook', { target }, runResult);

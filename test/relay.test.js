@@ -576,7 +576,7 @@ test('14. HTTP security headers, sliding-window 429 rate limiting, and maxConcur
       assert.equal(r.headers.get('x-frame-options'), 'DENY');
     }
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.7.0');
+    assert.equal(health.version, '0.8.0');
 
     // Rate limit allows 2 POST /api/incidents requests then returns 429 with Retry-After.
     const postInit = {
@@ -1023,8 +1023,147 @@ test('23. Missing INC-xxx never mutates open tickets, invalid dispatchTo leaves 
     const svcJson = await svcRes.json();
     assert.equal(svcJson.services.length, 4);
     const health = await (await fetch(`${baseHttp}/healthz`)).json();
-    assert.equal(health.version, '0.7.0');
+    assert.equal(health.version, '0.8.0');
   } finally {
+    server.close();
+  }
+});
+
+test('25. Connect action /twiml/status returns valid TwiML (<Dial>/<Hangup>) with HandoffData, rejects non-object JSON, and closes binary WS frames immediately with 1003', async () => {
+  const { server, store, baseHttp, baseWs } = await startTestServer({
+    chunkDelayMs: 1,
+    escalationNumber: '+15550108888',
+  });
+  const { port } = new URL(baseWs);
+  try {
+    // Non-object JSON arrays rejected with 400 on /twiml/voice and /twiml/status
+    for (const ep of ['/twiml/voice', '/twiml/status']) {
+      const r = await fetch(`${baseHttp}${ep}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '["bad"]',
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // Immediate binary WS frame (opcode 0x2, unfragmented or fragmented start) closes with 1003 before buffering 1 MiB
+    const binCloseCode = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(Number(port), '127.0.0.1');
+      let raw = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/conversation-relay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', (chunk) => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!upgraded) {
+          const idx = raw.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          raw = raw.subarray(idx + 4);
+          // Start of fragmented binary frame claiming 512 KiB (only header sent -> must reject 1003 immediately)
+          const hdr = Buffer.alloc(8);
+          hdr[0] = 0x02; // FIN=0, opcode=0x2 (binary)
+          hdr[1] = 0x80 | 126;
+          hdr.writeUInt16BE(50000, 2);
+          sock.write(hdr);
+        }
+        if (upgraded && raw.length >= 4 && (raw[0] & 0x0f) === 0x8) {
+          resolve(raw.readUInt16BE(2));
+          sock.destroy();
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => reject(new Error('timeout waiting for WS 1003 close')), 1500);
+    });
+    assert.equal(binCloseCode, 1003);
+
+    // Connect action callback with SessionStatus + HandoffData returns TwiML <Dial> and updates ticket timeline
+    const inc = store.createTicket({ serviceKey: 'database', severity: 'SEV-1', summary: 'Primary down', callSid: 'CA-HO-1' });
+    const handoffForm = new URLSearchParams({
+      CallSid: 'CA-HO-1',
+      SessionStatus: 'ended',
+      SessionDuration: '37',
+      HandoffData: JSON.stringify({ reason: 'voice_escalation', ticketId: inc.id }),
+    }).toString();
+    const hoRes = await fetch(`${baseHttp}/twiml/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: handoffForm,
+    });
+    assert.equal(hoRes.status, 200);
+    assert.match(hoRes.headers.get('content-type') || '', /application\/xml/);
+    const hoXml = await hoRes.text();
+    assert.match(hoXml, /<Dial>\+15550108888<\/Dial>/);
+    assert.match(hoXml, /INC-101/);
+    assert.equal(inc.timeline.some((e) => e.event === 'HANDOFF_ACTION'), true);
+
+    // Caller-resolved Connect action returns <Hangup />
+    const resForm = new URLSearchParams({
+      CallSid: 'CA-HO-2',
+      SessionStatus: 'ended',
+      HandoffData: JSON.stringify({ reason: 'caller_resolved' }),
+    }).toString();
+    const resTwiml = await (
+      await fetch(`${baseHttp}/twiml/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: resForm,
+      })
+    ).text();
+    assert.match(resTwiml, /<Hangup \/>/);
+
+    const md = await (await fetch(`${baseHttp}/api/export/postmortem`)).text();
+    assert.match(md, /\[handoff: voice_escalation\]/);
+  } finally {
+    server.close();
+  }
+});
+
+test('26. Voice runbook resolves active CallSid incident, cross-call isolation holds, and es-ES ticketStatus/dtmfUnknown localize cleanly', async () => {
+  const { server, store, baseWs } = await startTestServer({ chunkDelayMs: 1 });
+  const { ws, messages } = await connectWs(`${baseWs}/ws/conversation-relay`);
+  try {
+    // Open an unrelated incident on another call first to confirm cross-call isolation
+    const other = store.createTicket({ serviceKey: 'auth', severity: 'SEV-2', summary: 'Other call alert', callSid: 'CA-OTHER' });
+    assert.equal(store.acknowledgeIncident(''), null);
+    assert.equal(store.resolveIncident(''), null);
+    assert.equal(store.acknowledgeIncident('CA-MISSING'), null);
+    assert.equal(other.status, 'OPEN');
+
+    ws.send(JSON.stringify({ type: 'setup', sessionId: 'VX-V8', callSid: 'CA-V8', customParameters: { lang: 'es-ES' } }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Payments API tiene errores 500', lang: 'es-ES', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    assert.equal(store.incidents[0].id, 'INC-102');
+
+    // Voice "Run runbook" without naming service/INC-xxx must resolve CA-V8's active INC-102 & remediate payments-api
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Ejecutar runbook ahora', lang: 'es-ES', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const rbReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(rbReply, /payments-api/);
+    assert.equal(store.services.payments.status, 'healthy');
+    assert.equal(store.incidents[0].status, 'ACKNOWLEDGED');
+    assert.equal(other.status, 'OPEN');
+
+    // Localized ticketStatus in es-ES
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Estado INC-102', lang: 'es-ES', last: true }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const stReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(stReply, /El ticket INC-102 es SEV-1 para payments-api/);
+
+    // Localized unknown DTMF digit in es-ES
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '7' }));
+    await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true));
+    const dtmfReply = messages.filter((m) => m.type === 'text').map((m) => m.token).join('');
+    assert.match(dtmfReply, /Tecla 7 recibida/);
+  } finally {
+    ws.close();
     server.close();
   }
 });

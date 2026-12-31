@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  buildConnectHandoffTwiml,
   buildConversationRelayTwiml,
   resolveExternalRequestUrl,
   resolveInterruptSensitivity,
@@ -162,6 +163,7 @@ export function createRelayServer(options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const twilioAccountSid = options.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '';
   const twilioFromNumber = options.twilioFromNumber ?? process.env.TWILIO_FROM_NUMBER ?? '';
+  const escalationNumber = options.escalationNumber ?? process.env.ESCALATION_NUMBER ?? '';
   const trustProxy = Boolean(options.trustProxy);
   const maxConcurrentWs = options.maxConcurrentWs ?? 64;
   const rateLimiter = new SlidingWindowRateLimiter({
@@ -277,7 +279,7 @@ export function createRelayServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         service: 'twilio-voice-dispatch-relay',
-        version: '0.7.0',
+        version: '0.8.0',
         signatureRequired: Boolean(authToken),
         llmEnabled: Boolean(openAiKey),
         wsActive: store.metrics.wsActive,
@@ -484,7 +486,12 @@ export function createRelayServer(options = {}) {
         postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
       } else if (rawBody.trim()) {
         try {
-          postParams = JSON.parse(rawBody);
+          const parsed = JSON.parse(rawBody);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            sendJson(res, 400, { error: 'json_object_required' });
+            return;
+          }
+          postParams = parsed;
         } catch {
           sendJson(res, 400, { error: 'invalid_json' });
           return;
@@ -498,21 +505,63 @@ export function createRelayServer(options = {}) {
           return;
         }
       }
+      const rawHandoff = postParams.HandoffData ?? postParams.handoffData ?? '';
+      const sessionStatus = postParams.SessionStatus ?? postParams.sessionStatus ?? '';
+      const isConnectAction = rawHandoff !== '' || sessionStatus !== '';
+      let parsedHandoff = null;
+      if (typeof rawHandoff === 'string' && rawHandoff.trim()) {
+        try {
+          const obj = JSON.parse(rawHandoff);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsedHandoff = obj;
+        } catch {
+          parsedHandoff = null;
+        }
+      } else if (rawHandoff && typeof rawHandoff === 'object' && !Array.isArray(rawHandoff)) {
+        parsedHandoff = rawHandoff;
+      }
+      const handoffReason = parsedHandoff?.reason ? String(parsedHandoff.reason) : '';
+      const callSidVal = postParams.CallSid || postParams.callSid || 'CA-STATUS';
+      const callStatusVal = postParams.CallStatus || postParams.callStatus || sessionStatus || 'completed';
       const event = store.recordCallStatus({
-        callSid: postParams.CallSid || postParams.callSid || 'CA-STATUS',
-        callStatus: postParams.CallStatus || postParams.callStatus || 'completed',
+        callSid: callSidVal,
+        callStatus: callStatusVal,
         direction: postParams.Direction || postParams.direction || 'inbound',
-        durationSec: postParams.CallDuration ?? postParams.durationSec ?? null,
+        durationSec: postParams.CallDuration ?? postParams.SessionDuration ?? postParams.durationSec ?? null,
         from: postParams.From || postParams.from || '',
         to: postParams.To || postParams.to || '',
+        handoffReason,
       });
+      if (isConnectAction) {
+        const ticketIds = [];
+        if (parsedHandoff?.ticketId) ticketIds.push(parsedHandoff.ticketId);
+        if (Array.isArray(parsedHandoff?.openTickets)) ticketIds.push(...parsedHandoff.openTickets);
+        store.recordHandoffTimeline({
+          callSid: event.callSid,
+          ticketIds,
+          summary: `Connect action (${event.callStatus})${handoffReason ? ` reason=${handoffReason}` : ''}`,
+        });
+      }
       store.recordToolCall({
         sessionId: 'twilio-status-webhook',
         callSid: event.callSid,
-        tool: 'call_status_callback',
-        args: { callStatus: event.callStatus, durationSec: event.durationSec },
+        tool: isConnectAction ? 'connect_handoff_callback' : 'call_status_callback',
+        args: { callStatus: event.callStatus, durationSec: event.durationSec, handoffReason: handoffReason || undefined },
         result: { id: event.id },
       });
+      if (isConnectAction) {
+        const xml = buildConnectHandoffTwiml({
+          handoffData: rawHandoff,
+          sessionStatus: String(sessionStatus || callStatusVal),
+          escalationNumber,
+        });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(xml);
+        return;
+      }
       sendJson(res, 200, { ok: true, event });
       return;
     }
@@ -535,7 +584,12 @@ export function createRelayServer(options = {}) {
           postParams = Object.fromEntries(new URLSearchParams(rawBody).entries());
         } else if (contentType.includes('application/json') && rawBody.trim()) {
           try {
-            postParams = JSON.parse(rawBody);
+            const parsed = JSON.parse(rawBody);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: 'json_object_required' });
+              return;
+            }
+            postParams = parsed;
           } catch {
             sendJson(res, 400, { error: 'invalid_json' });
             return;
